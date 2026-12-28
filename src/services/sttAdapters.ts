@@ -149,6 +149,8 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
       speech_model: 'assemblyai-stt-3-7-realtime',
       speaker_labels: 'true',
       format_turns: 'true',
+      min_turn_silence: '450',
+      max_turn_silence: '750',
     });
     if (this.contextTerms.length > 0) {
       params.set('keyterms_prompt', JSON.stringify(this.contextTerms.slice(0, 100)));
@@ -203,8 +205,15 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
         if (data.type !== 'Turn' || !data.transcript?.trim()) return;
 
         if (!data.end_of_turn) {
+          // Render ONLY finalized clean words on partials (filters out Korean UTF-8 byte artifacts)
+          const cleanPartial = (data.words ?? [])
+            .filter((w) => w.word_is_final && w.text && !w.text.includes('\uFFFD'))
+            .map((w) => w.text!)
+            .join(' ')
+            .trim();
+          if (!cleanPartial) return;
           onEvent({
-            text: data.transcript.trim(),
+            text: cleanPartial,
             isFinal: false,
             confidence: 0.88,
             speakerKey: this.mapSpeakerLabel(data.speaker_label),
@@ -213,7 +222,6 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
           });
           return;
         }
-
         const words = (data.words ?? []).filter((w) => w.word_is_final && w.text);
         const runs: Array<{ sp?: string; texts: string[]; confSum: number; count: number }> = [];
         for (const w of words) {
