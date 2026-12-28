@@ -8,12 +8,20 @@ export interface SttEvent {
   timestampSec: number;
 }
 
+export interface DemoWord {
+  word: string;
+  start: number;
+  end: number;
+  probability?: number;
+}
+
 export interface DemoSegment {
   start: number;
   end: number;
   text: string;
   confidence: number;
   speakerKey?: number;
+  words?: DemoWord[];
 }
 
 export interface SttAdapter {
@@ -125,8 +133,9 @@ class DemoSttAdapter implements SttAdapter {
     onStatus: (status: string) => void;
   }): Promise<void> {
     onStatus('Whisper large-v3-turbo 실전 데모');
+    const STREAM_LAG_SEC = 0.45;
     const emittedFinal = new Set<number>();
-    let lastInterimIdx = -1;
+    let lastInterimText = '';
 
     const initialSec = this.getElapsedSec();
     this.segments.forEach((seg, idx) => {
@@ -138,13 +147,13 @@ class DemoSttAdapter implements SttAdapter {
       for (let i = 0; i < this.segments.length; i++) {
         if (emittedFinal.has(i)) continue;
         const seg = this.segments[i];
-        if (now >= seg.end) {
+        if (now >= seg.end + STREAM_LAG_SEC) {
           if (now - seg.end > 8) {
             emittedFinal.add(i);
             continue;
           }
           emittedFinal.add(i);
-          if (lastInterimIdx === i) lastInterimIdx = -1;
+          lastInterimText = '';
           onEvent({
             text: seg.text,
             isFinal: true,
@@ -152,18 +161,36 @@ class DemoSttAdapter implements SttAdapter {
             speakerKey: seg.speakerKey,
             timestampSec: Math.floor(seg.start),
           });
-        } else if (now >= seg.start && lastInterimIdx !== i) {
-          lastInterimIdx = i;
-          onEvent({
-            text: seg.text,
-            isFinal: false,
-            confidence: seg.confidence,
-            speakerKey: seg.speakerKey,
-            timestampSec: Math.floor(seg.start),
-          });
+        } else if (now >= seg.start + STREAM_LAG_SEC) {
+          // Reveal ONLY words whose spoken end-time has already passed (+ ASR lag)
+          let partial = '';
+          if (seg.words && seg.words.length > 0) {
+            partial = seg.words
+              .filter((w) => now >= w.end + STREAM_LAG_SEC)
+              .map((w) => w.word)
+              .join('')
+              .trim();
+          } else {
+            const dur = Math.max(0.5, seg.end - seg.start);
+            const frac = Math.max(0, Math.min(1, (now - seg.start - STREAM_LAG_SEC) / dur));
+            const words = seg.text.split(/\s+/);
+            const count = Math.floor(words.length * frac);
+            partial = words.slice(0, count).join(' ');
+          }
+          if (partial && partial !== lastInterimText) {
+            lastInterimText = partial;
+            onEvent({
+              text: partial,
+              isFinal: false,
+              confidence: seg.confidence,
+              speakerKey: seg.speakerKey,
+              timestampSec: Math.floor(seg.start),
+            });
+          }
+          break; // only stream the active segment
         }
       }
-    }, 120);
+    }, 100);
   }
 
   updateContextTerms(): void {}

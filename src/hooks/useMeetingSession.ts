@@ -12,6 +12,7 @@ import {
   reassignSpeakerCluster,
   scoreBlockImpact,
 } from '../engine/livingMinutes';
+import { refineBlockWithLlm } from '../engine/minutesRefiner';
 import { buildRankedWrapUpQueue } from '../engine/verifyGate';
 import { LocalAudioSession } from '../services/audioRecorder';
 import { finalizeMinutesWithOptionalLlm } from '../services/llmMinutes';
@@ -345,7 +346,7 @@ export function useMeetingSession() {
         setUtterances((prev) => [...prev, nextUtt]);
 
         setBlocks((prevBlocks) => {
-          const { blocks: nextBlocks, newLedgerItems } = ingestUtteranceIntoBlocks({
+          const { blocks: nextBlocks, newLedgerItems, settledBlocks } = ingestUtteranceIntoBlocks({
             blocks: prevBlocks,
             utterance: nextUtt,
             currentAgenda: agendaRef.current,
@@ -358,6 +359,30 @@ export function useMeetingSession() {
               const fresh = newLedgerItems.filter((item) => !existingIds.has(item.id));
               return fresh.length > 0 ? [...prevL, ...fresh] : prevL;
             });
+          }
+          if (settings.openaiApiKey.trim() && settledBlocks.length > 0) {
+            const lockedFacts = nextBlocks
+              .filter((b) => b.provenance === 'human')
+              .map((b) => b.text);
+            for (const sb of settledBlocks) {
+              void refineBlockWithLlm({
+                block: sb,
+                agendaTitle: sb.agendaTitle,
+                glossary: glossaryRef.current,
+                lockedFacts,
+                speakers: speakersRef.current,
+                settings,
+              }).then((proposal) => {
+                if (!proposal) return;
+                setBlocks((curr) =>
+                  curr.map((b) =>
+                    b.id === sb.id && b.provenance === 'ai'
+                      ? { ...b, pendingRevision: proposal }
+                      : b,
+                  ),
+                );
+              });
+            }
           }
           return nextBlocks;
         });
@@ -413,26 +438,44 @@ export function useMeetingSession() {
   }, [flashHighlight]);
 
   /**
-   * 1-keystroke (`1..9`) cluster-level speaker assignment for the latest turn
-   * (or an explicitly clicked block).
+   * 1-keystroke (`1..9`) speaker switch for the CURRENT live tail ONLY.
+   * NEVER overwrites an already-settled or human-locked previous block!
    */
   const assignSpeakerByKey = useCallback(
-    (keyNum: number, blockId?: string) => {
+    (keyNum: number) => {
       const targetSp = speakersRef.current.find((s) => s.key === keyNum);
       if (!targetSp) return;
       setActiveSpeakerId(targetSp.id);
+      activeSpeakerRef.current = targetSp.id;
 
-      const targetBlock = blockId
-        ? blocksRef.current.find((b) => b.id === blockId)
-        : [...blocksRef.current].reverse().find((b) => !b.pruned);
-
-      if (targetBlock && targetBlock.speakerId !== targetSp.id) {
-        pushUndo(`화자 → ${targetSp.name}`);
+      const tail = [...blocksRef.current].reverse().find((b) => !b.pruned);
+      if (
+        tail &&
+        tail.status === 'forming' &&
+        tail.provenance === 'ai' &&
+        elapsedRef.current - tail.timestampSec <= 4 &&
+        tail.speakerId !== targetSp.id
+      ) {
         setBlocks((prev) =>
-          reassignSpeakerCluster(prev, targetBlock.id, targetSp.id, false),
+          prev.map((b) => (b.id === tail.id ? { ...b, speakerId: targetSp.id } : b)),
         );
-        flashHighlight(targetBlock.id);
       }
+    },
+    [],
+  );
+
+  /**
+   * Explicit 1-click inline speaker reassignment on any specific block in LivingSpine.
+   */
+  const reassignBlockSpeaker = useCallback(
+    (blockId: string, newSpeakerId: string, propagateCluster = false) => {
+      const targetSp = speakersRef.current.find((s) => s.id === newSpeakerId);
+      if (!targetSp) return;
+      pushUndo(`화자 → ${targetSp.name}`);
+      setBlocks((prev) =>
+        reassignSpeakerCluster(prev, blockId, newSpeakerId, propagateCluster),
+      );
+      flashHighlight(blockId);
     },
     [pushUndo, flashHighlight],
   );
@@ -943,6 +986,7 @@ export function useMeetingSession() {
     finalizeMinutes,
     flagMoment,
     assignSpeakerByKey,
+    reassignBlockSpeaker,
     renameSpeakerCluster,
     submitComposer,
     applyDestructiveCommand,

@@ -325,9 +325,45 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--ghost); margi
   letter-spacing: 0.02em;
   color: var(--muted);
   margin-right: 8px;
+  border-radius: 4px;
+  transition: color var(--dur-fast), background var(--dur-fast);
 }
+.spk-runin:hover { color: var(--accent); background: var(--accent-soft); padding: 0 3px; margin-left: -3px; }
 .spk-runin.unnamed { color: var(--ghost); font-weight: 400; }
-
+.spk-runin.quiet { opacity: 0; }
+.row:hover .spk-runin.quiet { opacity: 0.7; }
+.spine-word {
+  color: inherit;
+  font: inherit;
+  border-radius: 4px;
+  transition: background var(--dur-fast);
+}
+.spine-word:hover { background: rgba(28, 25, 23, 0.055); }
+.spk-pop {
+  position: fixed;
+  z-index: 22;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 148px;
+  padding: 6px;
+  background: var(--raised);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-float);
+  animation: settle var(--dur-fast) var(--ease);
+}
+.spk-opt {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-ui);
+  color: var(--muted);
+  text-align: left;
+}
+.spk-opt:hover { background: var(--surface); color: var(--ink); }
+.spk-opt.active { color: var(--accent); font-weight: 600; }
 /* Revision tick channel (.rev) — contain:size guarantees zero reflow (§3.1, §6.4) */
 .row > .rev {
   grid-column: 4;
@@ -682,6 +718,8 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--ghost); margi
   font-weight: 650;
   letter-spacing: -0.02em;
   color: var(--ink);
+  resize: none;
+  overflow: hidden;
 }
 .doc-title-inp:focus-visible { outline: none; }
 .sec-label {

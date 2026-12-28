@@ -11,8 +11,8 @@ import { formatTime } from './types/meeting';
 export function App() {
   const s = useMeetingSession();
   const [glossaryPopOpen, setGlossaryPopOpen] = useState(false);
+  const [spinePopOpen, setSpinePopOpen] = useState(false);
   const [readyStage, setReadyStage] = useState(false);
-
   // Listening-mode global keymap per DESIGN_SYSTEM.md v2.0 §6.11
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -37,7 +37,7 @@ export function App() {
           s.setSettingsOpen(false);
           return;
         }
-        if (glossaryPopOpen) return;
+        if (glossaryPopOpen || spinePopOpen) return;
         if (s.phase === 'live' && s.composerOpen) {
           s.setComposerOpen(false);
           s.setPendingDestructive(null);
@@ -57,7 +57,7 @@ export function App() {
         }
       }
 
-      if (readyStage || s.phase !== 'live' || inInput || s.settingsOpen || glossaryPopOpen) {
+      if (readyStage || s.phase !== 'live' || inInput || s.settingsOpen || glossaryPopOpen || spinePopOpen) {
         return;
       }
 
@@ -81,7 +81,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [s, glossaryPopOpen, readyStage]);
+  }, [s, glossaryPopOpen, spinePopOpen, readyStage]);
 
   return (
     <div id="app" data-view={readyStage ? 'ready' : s.phase}>
@@ -196,6 +196,9 @@ export function App() {
           onPlayAt={(sec) => void s.playSnippetAt(sec)}
           onAcceptRevision={s.acceptPendingRevision}
           onEditBlock={s.editBlockInline}
+          onApplyGlossary={s.applyGlossaryFix}
+          onReassignSpeaker={s.reassignBlockSpeaker}
+          onInlinePopoverChange={setSpinePopOpen}
         />
       </section>
 

@@ -8,7 +8,8 @@ import type {
   VerifyCard,
 } from '../types/meeting';
 import { formatTime } from '../types/meeting';
-import { applyGlossaryToText, detectFlaggedSpans } from './glossary';
+import { detectFlaggedSpans } from './glossary';
+import { refineSpokenKoreanOffline } from './minutesRefiner';
 
 const DECISION_CUE =
   /(확정|보류|동결|취소|연기|철회|제외|금지|중단|승인|반대|합의|마감|안\s*받|하지\s*않|진행\s*안|불가)/;
@@ -68,11 +69,11 @@ export function ingestUtteranceIntoBlocks(params: {
   currentAgenda: string;
   glossary: GlossaryEntry[];
   durationSec: number;
-}): { blocks: MinutesBlock[]; newLedgerItems: LedgerItem[] } {
+}): { blocks: MinutesBlock[]; newLedgerItems: LedgerItem[]; settledBlocks: MinutesBlock[] } {
   const { utterance, currentAgenda, glossary, durationSec } = params;
   let blocks = [...params.blocks];
   const newLedgerItems: LedgerItem[] = [];
-
+  const settledBlocks: MinutesBlock[] = [];
   // 1. Dedupe against nearby human-locked facts (±20s window)
   const nearbyHuman = blocks.find(
     (b) =>
@@ -91,7 +92,7 @@ export function ingestUtteranceIntoBlocks(params: {
           }
         : b,
     );
-    return { blocks: applyAmberDotBudget(blocks, durationSec), newLedgerItems };
+    return { blocks: applyAmberDotBudget(blocks, durationSec), newLedgerItems, settledBlocks };
   }
 
   // 2. Merge into current forming tail block if same speaker + same agenda + close in time
@@ -109,7 +110,7 @@ export function ingestUtteranceIntoBlocks(params: {
 
   if (canAppendToTail && tail) {
     const mergedRaw = `${tail.rawText} ${utterance.rawText}`.trim();
-    const mergedText = applyGlossaryToText(mergedRaw, glossary).text;
+    const mergedText = refineSpokenKoreanOffline(mergedRaw, glossary);
     const minConf = Math.min(tail.confidence, utterance.confidence);
     const updated: MinutesBlock = {
       ...tail,
@@ -123,15 +124,19 @@ export function ingestUtteranceIntoBlocks(params: {
     };
     blocks[tailIdx] = updated;
     maybeExtractLedger(updated, newLedgerItems);
-    return { blocks: applyAmberDotBudget(blocks, durationSec), newLedgerItems };
+    return { blocks: applyAmberDotBudget(blocks, durationSec), newLedgerItems, settledBlocks };
   }
 
   // 3. Settle older forming blocks (keep at most 1 forming tail block active)
-  blocks = blocks.map((b) =>
-    b.status === 'forming' ? { ...b, status: 'settled' } : b,
-  );
+  blocks = blocks.map((b) => {
+    if (b.status !== 'forming') return b;
+    const settled: MinutesBlock = { ...b, status: 'settled' };
+    settledBlocks.push(settled);
+    return settled;
+  });
 
-  const impact = scoreBlockImpact(utterance.text, utterance.confidence);
+  const refinedText = refineSpokenKoreanOffline(utterance.rawText, glossary);
+  const impact = scoreBlockImpact(refinedText, utterance.confidence);
   const newBlock: MinutesBlock = {
     id: `blk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     timestampSec: utterance.timestampSec,
@@ -139,19 +144,19 @@ export function ingestUtteranceIntoBlocks(params: {
     speakerId: utterance.speakerId,
     agendaTitle: currentAgenda,
     rawText: utterance.rawText,
-    text: utterance.text,
+    text: refinedText,
     status: 'forming',
     provenance: 'ai',
     confidence: utterance.confidence,
     impactScore: impact,
     showAmberDot: false,
     sourceUtteranceIds: [utterance.id],
-    flaggedSpans: utterance.flaggedSpans,
+    flaggedSpans: detectFlaggedSpans(refinedText, utterance.confidence, glossary),
   };
 
   blocks.push(newBlock);
   maybeExtractLedger(newBlock, newLedgerItems);
-  return { blocks: applyAmberDotBudget(blocks, durationSec), newLedgerItems };
+  return { blocks: applyAmberDotBudget(blocks, durationSec), newLedgerItems, settledBlocks };
 }
 
 function maybeExtractLedger(block: MinutesBlock, out: LedgerItem[]): void {
@@ -202,11 +207,11 @@ export function applyGlossaryToBlocks(
 ): MinutesBlock[] {
   return blocks.map((b) => {
     if (b.provenance === 'human') return b;
-    const applied = applyGlossaryToText(b.rawText, glossary);
+    const refined = refineSpokenKoreanOffline(b.rawText, glossary);
     return {
       ...b,
-      text: applied.text,
-      flaggedSpans: detectFlaggedSpans(applied.text, b.confidence, glossary),
+      text: refined,
+      flaggedSpans: detectFlaggedSpans(refined, b.confidence, glossary),
     };
   });
 }

@@ -114,8 +114,9 @@ export function MinutesView({
                 {doc.dateIso} · {formatTime(doc.durationSec)} · 검증 {doc.verifiedPercent}%
                 {speakerSummary ? ` · ${speakerSummary}` : ''}
               </p>
-              <input
+              <textarea
                 className="doc-title-inp"
+                rows={2}
                 value={title}
                 onChange={(e) => onTitleChange(e.target.value)}
                 aria-label="회의 제목"

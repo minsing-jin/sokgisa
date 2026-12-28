@@ -9,9 +9,9 @@ import {
   ingestUtteranceIntoBlocks,
   reassignSpeakerCluster,
 } from './livingMinutes';
+import { refineSpokenKoreanOffline } from './minutesRefiner';
 import { buildRankedWrapUpQueue } from './verifyGate';
 import type { MinutesBlock, SpeakerCluster, TranscriptUtterance } from '../types/meeting';
-
 const SPEAKERS: SpeakerCluster[] = [
   { id: 'sp-1', key: 1, name: '화자 1', isNamed: false },
   { id: 'sp-2', key: 2, name: '화자 2', isNamed: false },
@@ -204,5 +204,15 @@ describe('Living Minutes Engine Invariants', () => {
     const md = exportLivingMinutesMarkdown(doc, true);
     expect(md).toContain('### 예산 검토');
     expect(md).toContain('검증률:');
+  });
+
+  it('refines raw Korean spoken fillers into concise minutes prose while preserving glossary & facts', () => {
+    const raw = '네, 근데 저는 이제 되게 어떤 높은 분을 많이 맞으셨어요.';
+    const refined = refineSpokenKoreanOffline(raw, [
+      { id: 'g1', wrong: '맞으셨어요', right: '마주쳤어요', appliedCount: 1, createdAt: 1 },
+    ]);
+    expect(refined).not.toMatch(/^네,/);
+    expect(refined).not.toContain('되게');
+    expect(refined).toContain('마주쳤어요');
   });
 });
