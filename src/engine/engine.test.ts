@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import {
+  applySteeringChatInstruction,
+  exportStructuredMinutesMarkdown,
+  synthesizeMinutesOffline,
+} from './agenticMinutes';
 import { parseComposerInput, parsePreFlightPaste } from './composerParser';
 import { addOrUpdateGlossaryRule, applyGlossaryToText, detectFlaggedSpans } from './glossary';
 import {
@@ -262,5 +267,48 @@ describe('Multilingual SOTA STT Router & Focus Question', () => {
     });
     expect(q.options.map((o) => o.value)).toEqual(['마주쳤어요', '맞으셨어요']);
     expect(q.targetSpan).toBe('맞으셨어요');
+  });
+});
+
+describe('v4 Agentic Live Minutes & Real-Time Steering Chat', () => {
+  it('synthesizes raw turns into agenda bullets and applies natural-language steering immediately', async () => {
+    const utts = [
+      makeUtt('u1', 15, '어떤 높은 볼에 많이 맞으셨어요. 인사를 한 번도 안 받으셨고.', 0.78, 'sp-1'),
+    ];
+    const items = synthesizeMinutesOffline({
+      currentItems: [],
+      newUtterances: utts,
+      currentAgenda: '추가 질의',
+      speakers: [{ id: 'sp-1', key: 1, name: '하니', isNamed: true }],
+      glossary: [],
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0].agenda).toBe('추가 질의');
+
+    const patch = await applySteeringChatInstruction({
+      instruction: '방금 맞으셨어요 아니고 마주쳤어요야',
+      currentItems: items,
+      recentUtterances: utts,
+      currentAgenda: '추가 질의',
+      elapsedSec: 30,
+      speakers: [{ id: 'sp-1', key: 1, name: '하니', isNamed: true }],
+      glossary: [],
+      settings: DEFAULT_SETTINGS,
+      proxy: { hasAssemblyAi: false, hasOpenAi: false, hasOpenRouter: false },
+    });
+    expect(patch.items[0].summary).toContain('마주쳤어요');
+    expect(patch.items[0].provenance).toBe('human');
+    expect(patch.newGlossaryRules).toEqual([{ wrong: '맞으셨어요', right: '마주쳤어요' }]);
+
+    const md = exportStructuredMinutesMarkdown({
+      title: '국정감사 회의록',
+      dateIso: '2026-12-29',
+      durationSec: 60,
+      items: patch.items,
+      mermaid: 'flowchart LR\n  A[질의] --> B[증언]',
+      glossary: [{ id: 'g1', wrong: '맞으셨어요', right: '마주쳤어요', appliedCount: 1, createdAt: 1 }],
+    });
+    expect(md).toContain('### 추가 질의');
+    expect(md).toContain('```mermaid');
   });
 });

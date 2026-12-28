@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  applySteeringChatInstruction,
+  runProofreaderAndSynthesizerAgent,
+  synthesizeMinutesOffline,
+} from '../engine/agenticMinutes';
 import { parseComposerInput, type ParsedCommand } from '../engine/composerParser';
 import {
   addOrUpdateGlossaryRule,
@@ -42,6 +47,8 @@ import type {
   MinutesDocument,
   PreFlightConfig,
   SpeakerCluster,
+  SteeringMessage,
+  StructuredMinutesItem,
   TranscriptUtterance,
   VerifyCard,
 } from '../types/meeting';
@@ -58,8 +65,9 @@ interface UndoSnapshot {
   blocks: MinutesBlock[];
   ledger: LedgerItem[];
   speakers: SpeakerCluster[];
+  structuredItems: StructuredMinutesItem[];
+  mermaid?: string;
 }
-
 export function useMeetingSession() {
   const [phase, setPhase] = useState<MeetingPhase>('live');
   const [title, setTitle] = useState('회의록');
@@ -89,13 +97,16 @@ export function useMeetingSession() {
   const [blocks, setBlocks] = useState<MinutesBlock[]>([]);
   const [ledger, setLedger] = useState<LedgerItem[]>([]);
   const [glossary, setGlossary] = useState<GlossaryEntry[]>(() => loadSavedGlossary());
+  const [structuredItems, setStructuredItems] = useState<StructuredMinutesItem[]>([]);
+  const [mermaid, setMermaid] = useState<string | undefined>(undefined);
+  const [steeringMessages, setSteeringMessages] = useState<SteeringMessage[]>([]);
+  const [isSyncingAgent, setIsSyncingAgent] = useState(false);
+  const [isSteeringBusy, setIsSteeringBusy] = useState(false);
+  const [flashedIds, setFlashedIds] = useState<string[]>([]);
+  const [steerOpen, setSteerOpen] = useState(true);
 
-  // DESIGN_SYSTEM.md §6.5 Single Focus Question (25s TTL, owns digit keys 1..2 while open)
   const [focusQuestion, setFocusQuestion] = useState<FocusQuestion | null>(null);
-
-  // Live A/B test comparison metrics (primary vs optional shadow STT provider)
   const [abStats, setAbStats] = useState<Record<string, AbProviderStats>>({});
-
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
   const [pendingDestructive, setPendingDestructive] = useState<
@@ -124,6 +135,12 @@ export function useMeetingSession() {
   const agendaRef = useRef(currentAgenda);
   const blocksRef = useRef(blocks);
   const ledgerRef = useRef(ledger);
+  const structuredItemsRef = useRef(structuredItems);
+  const mermaidRef = useRef(mermaid);
+  const utterancesRef = useRef(utterances);
+  const pendingSynthRef = useRef<TranscriptUtterance[]>([]);
+  const synthTimerRef = useRef<number | null>(null);
+  const flashItemsTimerRef = useRef<number | null>(null);
   const speakersRef = useRef(speakers);
   const proxyRef = useRef(proxyCaps);
 
@@ -135,6 +152,9 @@ export function useMeetingSession() {
   useEffect(() => { ledgerRef.current = ledger; }, [ledger]);
   useEffect(() => { speakersRef.current = speakers; }, [speakers]);
   useEffect(() => { proxyRef.current = proxyCaps; }, [proxyCaps]);
+  useEffect(() => { structuredItemsRef.current = structuredItems; }, [structuredItems]);
+  useEffect(() => { mermaidRef.current = mermaid; }, [mermaid]);
+  useEffect(() => { utterancesRef.current = utterances; }, [utterances]);
 
   // Discover local dev server proxy capabilities (OpenAI / OpenRouter) without exposing secrets
   useEffect(() => {
@@ -176,12 +196,21 @@ export function useMeetingSession() {
     highlightTimerRef.current = window.setTimeout(() => setHighlightedBlockId(null), 1200);
   }, []);
 
+  const flashItemIds = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    setFlashedIds(ids);
+    if (flashItemsTimerRef.current !== null) window.clearTimeout(flashItemsTimerRef.current);
+    flashItemsTimerRef.current = window.setTimeout(() => setFlashedIds([]), 1600);
+  }, []);
+
   const pushUndo = useCallback((label: string) => {
     setUndoToast({
       label,
       blocks: blocksRef.current,
       ledger: ledgerRef.current,
       speakers: speakersRef.current,
+      structuredItems: structuredItemsRef.current,
+      mermaid: mermaidRef.current,
     });
     if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
     undoTimerRef.current = window.setTimeout(() => setUndoToast(null), 6000);
@@ -192,6 +221,8 @@ export function useMeetingSession() {
     setBlocks(undoToast.blocks);
     setLedger(undoToast.ledger);
     setSpeakers(undoToast.speakers);
+    setStructuredItems(undoToast.structuredItems);
+    setMermaid(undoToast.mermaid);
     setUndoToast(null);
   }, [undoToast]);
 
@@ -427,6 +458,61 @@ export function useMeetingSession() {
           };
 
           setUtterances((prev) => [...prev, nextUtt]);
+          pendingSynthRef.current.push(nextUtt);
+
+          setStructuredItems((prevItems) =>
+            synthesizeMinutesOffline({
+              currentItems: prevItems,
+              newUtterances: [nextUtt],
+              currentAgenda: agendaRef.current,
+              speakers: speakersRef.current,
+              glossary: glossaryRef.current,
+            }),
+          );
+
+          if (synthTimerRef.current !== null) window.clearTimeout(synthTimerRef.current);
+          synthTimerRef.current = window.setTimeout(() => {
+            const batch = pendingSynthRef.current.splice(0, pendingSynthRef.current.length);
+            if (batch.length === 0) return;
+            setIsSyncingAgent(true);
+            void runProofreaderAndSynthesizerAgent({
+              currentItems: structuredItemsRef.current,
+              recentUtterances: batch,
+              currentAgenda: agendaRef.current,
+              speakers: speakersRef.current,
+              glossary: glossaryRef.current,
+              settings,
+              proxy: proxyRef.current,
+            }).then((res) => {
+              setIsSyncingAgent(false);
+              if (!res) return;
+              setStructuredItems(res.items);
+              if (res.newGlossaryRules.length > 0) {
+                let curGlossary = glossaryRef.current;
+                let curUtts = utterancesRef.current;
+                for (const rule of res.newGlossaryRules) {
+                  const appliedRule = addOrUpdateGlossaryRule(curGlossary, curUtts, rule.wrong, rule.right);
+                  curGlossary = appliedRule.glossary;
+                  curUtts = appliedRule.utterances;
+                }
+                setGlossary(curGlossary);
+                saveGlossary(curGlossary);
+                setUtterances(curUtts);
+                sttRef.current?.updateContextTerms(curGlossary.map((g) => g.right));
+              }
+              if (res.agentNote) {
+                setSteeringMessages((prevM) => [
+                  ...prevM,
+                  {
+                    id: `sm-auto-${Date.now()}`,
+                    role: 'agent',
+                    text: `↻ 자동 검수: ${res.agentNote}`,
+                    timestampSec: Math.floor(elapsedRef.current),
+                  },
+                ]);
+              }
+            });
+          }, 3500);
 
           setBlocks((prevBlocks) => {
             const { blocks: nextBlocks, newLedgerItems, settledBlocks } = ingestUtteranceIntoBlocks({
@@ -1028,7 +1114,7 @@ export function useMeetingSession() {
         settings,
         proxy: proxyRef.current,
       });
-      setMinutesDoc(doc);
+      setMinutesDoc({ ...doc, structuredItems: structuredItemsRef.current, mermaid: mermaidRef.current });
       setIsSynthesizing(false);
       setPhase('minutes');
     }
@@ -1047,11 +1133,68 @@ export function useMeetingSession() {
       settings,
       proxy: proxyRef.current,
     });
-    setMinutesDoc(doc);
+    setMinutesDoc({ ...doc, structuredItems: structuredItemsRef.current, mermaid: mermaidRef.current });
     setIsSynthesizing(false);
     setStatusMessage(enhancedByLlm ? 'LLM 보조 정리 완료 (확정 사실 불변)' : '회의록 완성');
     setPhase('minutes');
   }, [title, verifyCards, settings]);
+
+  const sendSteeringInstruction = useCallback(
+    async (instruction: string) => {
+      const clean = instruction.trim();
+      if (!clean) return;
+      const ts = Math.floor(elapsedRef.current);
+      setSteeringMessages((prev) => [
+        ...prev,
+        { id: `sm-u-${Date.now()}`, role: 'user', text: clean, timestampSec: ts },
+      ]);
+      setIsSteeringBusy(true);
+      pushUndo('Steering 반영');
+
+      const patch = await applySteeringChatInstruction({
+        instruction: clean,
+        currentItems: structuredItemsRef.current,
+        recentUtterances: utterancesRef.current,
+        currentAgenda: agendaRef.current,
+        elapsedSec: elapsedRef.current,
+        speakers: speakersRef.current,
+        glossary: glossaryRef.current,
+        currentMermaid: mermaidRef.current,
+        settings,
+        proxy: proxyRef.current,
+      });
+
+      setStructuredItems(patch.items);
+      if (patch.mermaid) setMermaid(patch.mermaid);
+      if (patch.newGlossaryRules.length > 0) {
+        let curG = glossaryRef.current;
+        let curU = utterancesRef.current;
+        for (const r of patch.newGlossaryRules) {
+          const applied = addOrUpdateGlossaryRule(curG, curU, r.wrong, r.right);
+          curG = applied.glossary;
+          curU = applied.utterances;
+        }
+        setGlossary(curG);
+        saveGlossary(curG);
+        setUtterances(curU);
+        setBlocks((prev) => applyGlossaryToBlocks(prev, curG));
+        sttRef.current?.updateContextTerms(curG.map((g) => g.right));
+      }
+      flashItemIds(patch.affectedItemIds);
+      setSteeringMessages((prev) => [
+        ...prev,
+        {
+          id: `sm-a-${Date.now()}`,
+          role: 'agent',
+          text: patch.reply,
+          timestampSec: Math.floor(elapsedRef.current),
+          affectedItemIds: patch.affectedItemIds,
+        },
+      ]);
+      setIsSteeringBusy(false);
+    },
+    [settings, pushUndo, flashItemIds],
+  );
 
   const confirmVerifyCard = useCallback((id: string, editedText?: string) => {
     setVerifyCards((prev) =>
@@ -1078,6 +1221,11 @@ export function useMeetingSession() {
     setInterimText('');
     setBlocks([]);
     setLedger([]);
+    setStructuredItems([]);
+    setMermaid(undefined);
+    setSteeringMessages([]);
+    setFlashedIds([]);
+    pendingSynthRef.current = [];
     setAbStats({});
     setVerifyCards([]);
     setMinutesDoc(null);
@@ -1147,6 +1295,15 @@ export function useMeetingSession() {
     submitComposer,
     applyDestructiveCommand,
     applyGlossaryFix,
+    structuredItems,
+    mermaid,
+    steeringMessages,
+    isSyncingAgent,
+    isSteeringBusy,
+    flashedIds,
+    steerOpen,
+    setSteerOpen,
+    sendSteeringInstruction,
     editBlockInline,
     acceptPendingRevision,
     playSnippetAt,

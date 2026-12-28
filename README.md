@@ -1,40 +1,44 @@
-# Sokgisa Copilot (v2)
+# Sokgisa Copilot (v4)
 
-**Living Minutes + Zero-HITL LLM Steering Companion**  
-*오픈소스(MIT) · 100% 봇리스(Bot-free) · 2026 한국어 SOTA STT 지원*
+**Agentic Live Meeting Minutes + Real-Time Steering Chat**  
+*오픈소스(MIT) · 100% 봇리스(Bot-free) · 2026 다국어 SOTA STT 라우터*
 
-> **핵심 본질:** SOTA STT도 회의실 원거리 발화·말 겹침·화자 교체·치명적 의미 반전(`마주쳤어요 → 맞으셨어요`)에서는 물리적으로 무너진다.  
-> **Sokgisa Copilot**은 평온한 구간에서는 **0타(Zero-HITL)** 로 실시간 구조화 회의록(Living Minutes)을 자동 작성하고, AI가 틀린 순간에만 속기사가 **1~2초 최소 입력**으로 LLM을 조향(Steer)하는 컴패니언이다.
+> **핵심 본질:** 켜놓고 말하면 AI가 실시간으로 **안건별 회의록·핵심 결정·할 일**을 정리하고 백그라운드 에이전트가 오타를 계속 검수한다. 사람은 단어 하나하나를 쫓아 고치는 대신, 옆의 **실시간 Steering 채팅으로 자연어 지시만 내려** 못 들은 원거리 발언·오인식·결정 변경·Mermaid 구조도를 즉시 반영한다.
 
 ## 문서
 
-- [`ESSENCE.md`](./ESSENCE.md) — 문제 설정과 v2 본질
-- [`LESSONS.md`](./LESSONS.md) — 글로벌 시장 실패 사례, `whisper base` vs `large-v3-turbo` 실측 감사, 2026 한국어 SOTA 벤치마크, Claude Sonnet 5.5와의 UX 토론 기록
-- [`DESIGN_SYSTEM.md`](./DESIGN_SYSTEM.md) — Claude Sonnet 5.5가 설계한 v2.0 디자인 시스템(따뜻한 종이 톤, 3영역 편집 레이아웃, Stillness Law, Off-screen Revision, Gap Detector, Amber Budget)
-## 2026 다국어 SOTA STT 라우터 & A/B 테스트
+- [`ESSENCE.md`](./ESSENCE.md) — 문제 설정과 v4 본질
+- [`LESSONS.md`](./LESSONS.md) — 글로벌 시장 실패 사례, `whisper base` vs `large-v3-turbo` 감사, 2026 SOTA 벤치마크, UX 토론 기록
+- [`DESIGN_SYSTEM.md`](./DESIGN_SYSTEM.md) — 따뜻한 종이 톤 미니멀 디자인 시스템
 
-단일 벤더에 종속되지 않고 언어·코드스위칭·보안 정책에 따라 상용 SOTA API를 자동 라우팅합니다(`src/services/sttRouter.ts`).
+## 2026 다국어 SOTA STT 라우터 (`src/services/sttRouter.ts`)
 
-| 조건 | 우선 라우팅 순서 |
-|---|---|
-| **다국어 자동 · 한/일/중 (`auto`, `ko`, `ja`, `zh`)** | **Soniox `stt-rt-v6`** (한국어 4.2% CER · 실시간 화자분리) → ElevenLabs `Scribe v2` → OpenAI `gpt-4o-transcribe` → Deepgram `Nova-3` → Web Speech |
-| **영어 · 유럽어 (`en`, `es`, `de`, `fr`)** | **Deepgram `Nova-3`** (최저 확정 지연 + 화자분리) → Soniox `stt-rt-v6` → OpenAI `gpt-4o-transcribe` → ElevenLabs `Scribe v2` → Web Speech |
-| **로컬 보안 모드 (`local-only`)** | 사내 로컬 WebSocket (`WhisperLiveKit` / `Nemotron-3-Diarization` + `Qwen3-ASR` / `Cohere Transcribe 2`) |
-| **실시간 A/B Shadow 비교** | 동일한 라이브 오디오 스트림에 두 상용 엔진을 병렬 연결해 신뢰도·지연·샘플을 실시간 비교 |
+| 우선순위 | 엔진 | 핵심 강점 |
+|---|---|---|
+| **1순위 (종합 SOTA)** | **AssemblyAI `STT-3.7-Realtime`** | 원거리 다화자 회의 화자분리 **6.30% DER (1위)** · 한국어 포함 32개 언어 단일 스트림 코드스위칭 · 단어 단위 화자 분리 |
+| **2순위** | **ElevenLabs `Scribe v3 / v2`** | NOTSOFAR 화자분리 **9.63% DER** · 한국어 4.5% CER |
+| **3순위** | **Soniox `stt-rt-v6`** (한/일/중) · **Deepgram `Nova-3`** (영/유럽) | 한국어 저비용(4.2% CER) / 영·유럽 저지연(60ms) |
+| **대안 / 보안** | **OpenRouter Audio** · **OpenAI `gpt-4o-transcribe`** · **로컬 WS (`WhisperLiveKit`)** | 원키 멀티모달 스트리밍 · 망분리 온프레미스 · 실시간 A/B Shadow 비교 |
 
-## 최소 인지 자원 HITL 조향 UX
+## v4 UX: 실시간 정리 + 1초 자율 Steering
 
-- **`준비` (선택, 20초 프리플라이트):** 초대장·`민수 지영 / 안건` 한 줄 붙여넣고 `Enter` (비워두면 즉시 스킵).
-- **실시간 LLM 컴패니언 + Focus Question (`src/engine/minutesRefiner.ts`):**
-  - 음향 점수가 높아도 문맥상 말이 안 되는 ASR 오인식·의미 반전을 LLM이 블라인드로 탐지해 여백에 **`1 후보A` `2 원문`** 으로 자동 제시 → **글 전체를 읽지 않고 숫자 `1` 한 타**로 교정(과거+미래 용어집 자동 반영).
-  - 정제된 문장은 화면에서 움직이지 않고 우측 2×16px 세이지 틱(Off-screen Revision)으로만 제안.
-- **회의 중 1초 조향:**
-  - **`Space`**: 반응 지연을 보정한 **T−8초 역산 `⚑` 플래그**.
-  - **`1`–`9`**: Focus Question 열림 시 1타 교정, 평소에는 현재 live tail 화자 전환(과거 확정 블록 보호).
-  - **본문 1클릭 수정:** 메인 회의록의 어떤 단어나 화자 이름도 클릭 1번으로 즉시 교정(`⌘Z` 되돌리기).
-  - **`Enter`**: 1줄 결정론적 Composer(`@화자`, `/안건`, `/결정`, `/용어 a=b`, `!사실 고정`, `- @담당 할 일`, `-- 제외`).
-- **블라인드 오디오 파일 스트리밍 테스트:** 미리 전사한 가짜 데모 JSON을 쓰지 않고, 설정의 **`오디오 파일 테스트`** 로 임의의 실제 오디오를 Web Audio `MediaStream`에 실어 상용 STT 라우터로 실시간 검증 가능.
-- **종료 직후 (`확인` → `회의록`):** 영향도 상위 최대 7개만 `▶ 3초` 원음 확인 → `○ / ◐ / ●` 출처 잉크 · 검증률(%) · **안건별 / 시간순** 전환 및 Markdown 복사/내보내기.
+- **좌측 메인 — 살아있는 구조화 회의록 (`LiveMinutesView`):**
+  - **핵심 결정 · 할 일** 과 **안건별 요점** 이 실시간으로 정리되며, 백그라운드 검수 에이전트가 오인식을 자동 보정 (`↻`).
+  - 어느 불릿이나 클릭하면 **원문 전사 근거**가 펼쳐지고, 앞의 시간(`00:47 ▶`)을 누르면 **로컬 3초 원음**이 즉시 재생.
+  - 출처 잉크 구분: `○` AI 초안 · `◐` 자동/사후 검수 · `●` 인간 Steering 확정(LLM 임의 변경 금지).
+- **우측 — 실시간 Steering 채팅 (`SteeringChat`):**
+  - *"방금 맞으셨어요 아니고 마주쳤어요야"* → 해당 불릿 수정 + 과거/미래 용어집 자동 등록 + 1.6초 하이라이트 플래시
+  - *"멀리서 김팀장이 예산 2억 보류 반대했어"* → 원음에 없는 원거리 발언을 해당 안건·결정에 `●` 확정 추가
+  - *"지금 논의한 구조 mermaid로 그려줘"* → 회의록 안에 Mermaid 구조도 슬롯 즉시 생성
+  - 잘못 반영됐을 땐 **`⌘Z`** 즉시 되돌리기.
+
+## 실행 및 검증
+
+```bash
+bun install
+bun run dev
+```
+
 ```bash
 bun run test
 bun run build

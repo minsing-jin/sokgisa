@@ -140,6 +140,34 @@ export interface AbProviderStats {
   avgLatencyMs: number;
   lastSample: string;
 }
+export type MinutesItemKind = 'point' | 'decision' | 'action';
+
+export interface StructuredMinutesItem {
+  id: string;
+  agenda: string;
+  kind: MinutesItemKind;
+  summary: string;
+  speakers: string[];
+  timestampSec: number;
+  rawEvidence: string;
+  provenance: Provenance; // ○ ai | ◐ verified/proofread | ● human-steered (immutable)
+  proofreadNote?: string; // e.g. "맞으셨어요 → 마주쳤어요"
+  updatedAtMs: number;
+}
+
+export interface SteeringMessage {
+  id: string;
+  role: 'user' | 'agent';
+  text: string;
+  timestampSec: number;
+  affectedItemIds?: string[];
+}
+
+export interface LiveMinutesState {
+  items: StructuredMinutesItem[];
+  mermaid?: string;
+  lastSyncedUtteranceCount: number;
+}
 
 export interface MinutesDocument {
   title: string;
@@ -147,13 +175,14 @@ export interface MinutesDocument {
   durationSec: number;
   verifiedPercent: number;
   blocks: MinutesBlock[];
+  structuredItems?: StructuredMinutesItem[];
+  mermaid?: string;
   decisions: LedgerItem[];
   actions: LedgerItem[];
   byAgenda: Array<{ agendaTitle: string; blocks: MinutesBlock[] }>;
   glossary: GlossaryEntry[];
   speakers: SpeakerCluster[];
 }
-
 export interface AppSettings {
   provider: SttProviderId;
   shadowProvider: ConcreteSttProviderId | 'none'; // Optional live A/B test challenger

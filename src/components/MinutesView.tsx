@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { exportStructuredMinutesMarkdown } from '../engine/agenticMinutes';
 import { exportLivingMinutesMarkdown } from '../engine/livingMinutes';
 import type { MinutesBlock, MinutesDocument } from '../types/meeting';
 import { formatTime } from '../types/meeting';
@@ -26,11 +27,25 @@ export function MinutesView({
 
   const speakerMap = new Map((doc?.speakers ?? []).map((s) => [s.id, s.name]));
 
+  const buildMarkdown = () => {
+    if (!doc) return '';
+    if (doc.structuredItems && doc.structuredItems.length > 0) {
+      return exportStructuredMinutesMarkdown({
+        title,
+        dateIso: doc.dateIso,
+        durationSec: doc.durationSec,
+        items: doc.structuredItems,
+        mermaid: doc.mermaid,
+        glossary: doc.glossary,
+      });
+    }
+    return exportLivingMinutesMarkdown({ ...doc, title }, groupByAgenda);
+  };
+
   const handleCopy = async () => {
     if (!doc) return;
-    const md = exportLivingMinutesMarkdown({ ...doc, title }, groupByAgenda);
     try {
-      await navigator.clipboard.writeText(md);
+      await navigator.clipboard.writeText(buildMarkdown());
     } catch {
       // Fallback when clipboard unavailable
     }
@@ -40,7 +55,7 @@ export function MinutesView({
 
   const handleExport = () => {
     if (!doc) return;
-    const md = exportLivingMinutesMarkdown({ ...doc, title }, groupByAgenda);
+    const md = buildMarkdown();
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { EnginePopover } from './components/EnginePopover';
-import { LivingSpine } from './components/LivingSpine';
+import { LiveMinutesView } from './components/LiveMinutesView';
 import { MinutesView } from './components/MinutesView';
 import { ReadyView } from './components/ReadyView';
+import { SteeringChat } from './components/SteeringChat';
 import { TranscriptDrawer } from './components/TranscriptDrawer';
 import { VerifyView } from './components/VerifyView';
 import { useMeetingSession } from './hooks/useMeetingSession';
@@ -11,7 +12,6 @@ import { formatTime } from './types/meeting';
 export function App() {
   const s = useMeetingSession();
   const [glossaryPopOpen, setGlossaryPopOpen] = useState(false);
-  const [spinePopOpen, setSpinePopOpen] = useState(false);
   const [readyStage, setReadyStage] = useState(false);
   // Listening-mode global keymap per DESIGN_SYSTEM.md v2.0 §6.11
   useEffect(() => {
@@ -37,7 +37,7 @@ export function App() {
           s.setSettingsOpen(false);
           return;
         }
-        if (glossaryPopOpen || spinePopOpen) return;
+        if (glossaryPopOpen) return;
         if (s.phase === 'live' && s.focusQuestion) {
           s.dismissFocusQuestion();
           return;
@@ -61,7 +61,7 @@ export function App() {
         }
       }
 
-      if (readyStage || s.phase !== 'live' || inInput || s.settingsOpen || glossaryPopOpen || spinePopOpen) {
+      if (readyStage || s.phase !== 'live' || inInput || s.settingsOpen || glossaryPopOpen) {
         return;
       }
 
@@ -85,7 +85,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [s, glossaryPopOpen, spinePopOpen, readyStage]);
+  }, [s, glossaryPopOpen, readyStage]);
 
   return (
     <div id="app" data-view={readyStage ? 'ready' : s.phase}>
@@ -149,12 +149,20 @@ export function App() {
             <button
               type="button"
               className="txt"
+              aria-expanded={s.steerOpen}
+              onClick={() => s.setSteerOpen(!s.steerOpen)}
+            >
+              Steering
+            </button>
+            <button
+              type="button"
+              className="txt"
               aria-expanded={s.drawerOpen}
               onClick={() => s.setDrawerOpen(!s.drawerOpen)}
             >
-              자막
+              원문
             </button>
-            {s.isRecording || s.blocks.length > 0 ? (
+            {s.isRecording || s.structuredItems.length > 0 || s.blocks.length > 0 ? (
               <button
                 type="button"
                 className="end"
@@ -174,39 +182,30 @@ export function App() {
           </div>
         </header>
 
-        <LivingSpine
-          blocks={s.blocks}
-          ledger={s.ledger}
-          speakers={s.speakers}
-          activeSpeakerId={s.activeSpeakerId}
-          interimText={s.interimText}
-          elapsedSec={s.elapsedSec}
-          isRecording={s.isRecording}
-          composerOpen={s.composerOpen}
-          composerText={s.composerText}
-          pendingDestructive={s.pendingDestructive}
-          highlightedBlockId={s.highlightedBlockId}
-          focusQuestion={s.focusQuestion}
-          errorMessage={s.errorMessage}
-          onComposerChange={s.setComposerText}
-          onComposerSubmit={() => s.submitComposer()}
-          onComposerClose={() => {
-            s.setComposerOpen(false);
-            s.setPendingDestructive(null);
-          }}
-          onConfirmDestructive={() => {
-            if (s.pendingDestructive) s.applyDestructiveCommand(s.pendingDestructive);
-          }}
-          onCancelDestructive={() => s.setPendingDestructive(null)}
-          onPlayAt={(sec) => void s.playSnippetAt(sec)}
-          onAcceptRevision={s.acceptPendingRevision}
-          onEditBlock={s.editBlockInline}
-          onApplyGlossary={s.applyGlossaryFix}
-          onReassignSpeaker={s.reassignBlockSpeaker}
-          onSplitTurnAtTerm={s.splitBlockAtTerm}
-          onResolveQuestion={s.resolveFocusQuestion}
-          onInlinePopoverChange={setSpinePopOpen}
-        />
+        <div className={`agentic-shell${s.steerOpen ? ' with-steer' : ''}`}>
+          <LiveMinutesView
+            title={s.title}
+            items={s.structuredItems}
+            mermaid={s.mermaid}
+            interimText={s.interimText}
+            activeSpeakerName={s.speakers.find((sp) => sp.id === s.activeSpeakerId)?.name}
+            elapsedSec={s.elapsedSec}
+            isRecording={s.isRecording}
+            isSyncingAgent={s.isSyncingAgent}
+            flashedIds={s.flashedIds}
+            errorMessage={s.errorMessage}
+            onTitleChange={s.setTitle}
+            onPlayAt={(sec) => void s.playSnippetAt(sec)}
+          />
+          <SteeringChat
+            open={s.steerOpen}
+            messages={s.steeringMessages}
+            isBusy={s.isSteeringBusy}
+            canUndo={Boolean(s.undoToast)}
+            onSend={(inst) => void s.sendSteeringInstruction(inst)}
+            onUndo={s.undoLastEdit}
+          />
+        </div>
       </section>
 
       {/* ② Ranked 60s Wrap-Up Queue */}
