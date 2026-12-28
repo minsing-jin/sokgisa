@@ -28,9 +28,10 @@ interface EnginePopoverProps {
 
 const PROVIDERS: Array<{ id: SttProviderId; label: string }> = [
   { id: 'auto', label: '자동 라우팅' },
+  { id: 'assemblyai', label: 'AssemblyAI 3.7 ★' },
+  { id: 'elevenlabs', label: 'Scribe v3' },
   { id: 'soniox', label: 'Soniox v6' },
   { id: 'deepgram', label: 'Nova-3' },
-  { id: 'elevenlabs', label: 'Scribe v2' },
   { id: 'openrouter', label: 'OpenRouter Audio' },
   { id: 'openai', label: 'GPT-4o' },
   { id: 'whisperlivekit', label: '로컬 WS' },
@@ -50,10 +51,10 @@ const LANGUAGES: Array<{ id: LanguageCode; label: string }> = [
 
 const SHADOW_OPTIONS: Array<{ id: ConcreteSttProviderId | 'none'; label: string }> = [
   { id: 'none', label: '끄기' },
-  { id: 'soniox', label: 'Soniox' },
+  { id: 'assemblyai', label: 'AssemblyAI 3.7' },
+  { id: 'elevenlabs', label: 'Scribe v3' },
+  { id: 'soniox', label: 'Soniox v6' },
   { id: 'deepgram', label: 'Nova-3' },
-  { id: 'openai', label: 'GPT-4o' },
-  { id: 'elevenlabs', label: 'Scribe v2' },
 ];
 
 export function EnginePopover({
@@ -150,9 +151,22 @@ export function EnginePopover({
         </div>
       )}
 
+      {(settings.provider === 'auto' || settings.provider === 'assemblyai' || settings.shadowProvider === 'assemblyai') && (
+        <label className="cfg-row">
+          <span>AssemblyAI Key (다화자 회의 1위 · DER 6.3% · 무료 $50{proxyCaps.hasAssemblyAi ? ' · 서버 연결됨' : ''})</span>
+          <input
+            type="password"
+            className="cfg-in"
+            placeholder={proxyCaps.hasAssemblyAi ? '서버 환경변수 사용 중' : 'assemblyai key...'}
+            value={settings.assemblyAiApiKey}
+            onChange={(e) => onChange({ assemblyAiApiKey: e.target.value })}
+          />
+        </label>
+      )}
+
       {(settings.provider === 'auto' || settings.provider === 'soniox' || settings.shadowProvider === 'soniox') && (
         <label className="cfg-row">
-          <span>Soniox API Key (CJK·다국어 1위 · 화자분리)</span>
+          <span>Soniox API Key (한국어 가성비 · CER 4.2%)</span>
           <input
             type="password"
             className="cfg-in"

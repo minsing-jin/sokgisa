@@ -12,23 +12,18 @@ export interface RouteDecision {
 }
 
 export interface ServerProxyCapabilities {
+  hasAssemblyAi: boolean;
   hasOpenAi: boolean;
   hasOpenRouter: boolean;
 }
 
 /**
- * 2026 Multilingual SOTA STT Router.
- * Routes commercial STT APIs dynamically by spoken language, code-switching
- * profile, privacy constraint, and available credentials — avoiding single-vendor
- * lock-in and supporting live A/B shadow benchmarking.
- *
- * Benchmark basis (2026 Speko & multi-speaker evaluations):
- * - CJK / Multilingual Code-Switching (`auto`, `ko`, `ja`, `zh`):
- *   Soniox stt-rt-v6 (4.2% KO CER, native diarization + multilingual switching)
- *   > ElevenLabs Scribe v2 (4.5%) > OpenAI gpt-4o-transcribe (4.9%) > Deepgram Nova-3 > Local > WebSpeech
- * - English / European (`en`, `es`, `de`, `fr`):
- *   Deepgram Nova-3 (lowest finalize latency + strong EN/EU diarization)
- *   > Soniox stt-rt-v6 > OpenAI gpt-4o-transcribe > ElevenLabs Scribe v2 > Local > WebSpeech
+ * 2026 Multilingual Multi-Party Meeting SOTA STT Router.
+ * Nov-Dec 2026 Benchmarks (NOTSOFAR distant-mic meetings + Speko + AA-WER):
+ * - #1 AssemblyAI-STT-3.7-Realtime (6.30% NOTSOFAR DER, 32-lang code-switching, word-level speaker runs)
+ * - #2 ElevenLabs Scribe v3 / v2 Realtime (9.63% NOTSOFAR DER, 4.5% KO CER)
+ * - #3 Soniox stt-rt-v6 (4.2% KO CER, $0.12/hr)
+ * - #4 Deepgram Nova-3 (low-latency EN/EU)
  */
 export function resolveSttRoute(
   settings: AppSettings,
@@ -45,6 +40,8 @@ export function resolveSttRoute(
 
   const isAvailable = (id: ConcreteSttProviderId): boolean => {
     switch (id) {
+      case 'assemblyai':
+        return Boolean(settings.assemblyAiApiKey.trim() || proxy.hasAssemblyAi);
       case 'soniox':
         return Boolean(settings.sonioxApiKey.trim());
       case 'elevenlabs':
@@ -93,17 +90,19 @@ export function resolveSttRoute(
 
 export function getLanguagePriority(lang: LanguageCode): ConcreteSttProviderId[] {
   if (lang === 'en' || lang === 'es' || lang === 'de' || lang === 'fr') {
-    return ['deepgram', 'soniox', 'openrouter', 'openai', 'elevenlabs', 'whisperlivekit', 'webspeech'];
+    return ['assemblyai', 'elevenlabs', 'deepgram', 'soniox', 'openrouter', 'openai', 'whisperlivekit', 'webspeech'];
   }
-  return ['soniox', 'elevenlabs', 'openrouter', 'openai', 'deepgram', 'whisperlivekit', 'webspeech'];
+  return ['assemblyai', 'elevenlabs', 'soniox', 'openrouter', 'openai', 'deepgram', 'whisperlivekit', 'webspeech'];
 }
 
 export function providerLabel(id: ConcreteSttProviderId): string {
   switch (id) {
+    case 'assemblyai':
+      return 'AssemblyAI 3.7';
     case 'soniox':
       return 'Soniox v6';
     case 'elevenlabs':
-      return 'Scribe v2';
+      return 'Scribe v3';
     case 'openai':
       return 'GPT-4o Transcribe';
     case 'deepgram':

@@ -11,12 +11,42 @@ function localApiProxyPlugin(): Plugin {
     name: 'sokgisa-local-api-proxy',
     configureServer(server) {
       server.middlewares.use('/api/health', (_req, res) => {
+        const hasAssemblyAi = Boolean(process.env.ASSEMBLYAI_API_KEY);
         const hasOpenAi = Boolean(process.env.OPENAI_API_KEY_REAL || process.env.OPENAI_API_KEY);
         const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ hasOpenAi, hasOpenRouter }));
+        res.end(JSON.stringify({ hasAssemblyAi, hasOpenAi, hasOpenRouter }));
       });
 
+      server.middlewares.use('/api/stt/assemblyai-token', async (req, res) => {
+        const clientKey = String(req.headers['x-assemblyai-key'] || '').trim();
+        const apiKey = clientKey || process.env.ASSEMBLYAI_API_KEY || '';
+        if (!apiKey) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({ error: 'ASSEMBLYAI_API_KEY not configured' }));
+          return;
+        }
+        try {
+          const upstream = await fetch('https://token.assemblyai.com/v1/token', {
+            method: 'POST',
+            headers: {
+              Authorization: apiKey,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              product: 'streaming',
+              expires_in_seconds: 60,
+              max_session_duration_seconds: 3600,
+            }),
+          });
+          res.statusCode = upstream.status;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(Buffer.from(await upstream.arrayBuffer()));
+        } catch (err) {
+          res.statusCode = 502;
+          res.end(JSON.stringify({ error: String(err) }));
+        }
+      });
       server.middlewares.use('/api/stt/openai', async (req, res) => {
         const apiKey = process.env.OPENAI_API_KEY_REAL || process.env.OPENAI_API_KEY;
         if (!apiKey) {

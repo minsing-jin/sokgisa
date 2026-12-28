@@ -2,14 +2,14 @@ export type MeetingPhase = 'live' | 'verify' | 'minutes';
 
 export type SttProviderId =
   | 'auto'
-  | 'soniox'
+  | 'assemblyai'
   | 'elevenlabs'
-  | 'openai'
+  | 'soniox'
   | 'deepgram'
   | 'openrouter'
+  | 'openai'
   | 'whisperlivekit'
   | 'webspeech';
-
 export type ConcreteSttProviderId = Exclude<SttProviderId, 'auto'>;
 
 export type LanguageCode = 'auto' | 'ko' | 'en' | 'ja' | 'zh' | 'es' | 'de' | 'fr';
@@ -159,6 +159,7 @@ export interface AppSettings {
   shadowProvider: ConcreteSttProviderId | 'none'; // Optional live A/B test challenger
   language: LanguageCode;
   privacyMode: 'cloud' | 'local-only';
+  assemblyAiApiKey: string;
   sonioxApiKey: string;
   elevenLabsApiKey: string;
   deepgramApiKey: string;

@@ -55,6 +55,8 @@ export function createConcreteSttAdapter(
   proxy: ServerProxyCapabilities,
 ): SttAdapter {
   switch (providerId) {
+    case 'assemblyai':
+      return new AssemblyAi37RealtimeAdapter(settings, stream, getElapsedSec, proxy);
     case 'soniox':
       return new SonioxRealtimeAdapter(settings, stream, getElapsedSec);
     case 'elevenlabs':
@@ -72,6 +74,214 @@ export function createConcreteSttAdapter(
   }
 }
 
+/**
+ * AssemblyAI `assemblyai-stt-3-7-realtime` — Nov/Dec 2026 #1 Multi-Party Meeting
+ * Streaming Diarization SOTA (6.30% NOTSOFAR DER, 32 languages incl. Korean,
+ * native code-switching, word-level speaker attribution, and keyterms prompting).
+ */
+class AssemblyAi37RealtimeAdapter implements SttAdapter {
+  readonly id: ConcreteSttProviderId = 'assemblyai';
+  private ws: WebSocket | null = null;
+  private audioCtx: AudioContext | null = null;
+  private processor: ScriptProcessorNode | null = null;
+  private contextTerms: string[] = [];
+  private speakerMap = new Map<string, number>();
+
+  constructor(
+    private readonly settings: AppSettings,
+    private readonly stream: MediaStream | null,
+    private readonly getElapsedSec: () => number,
+    private readonly proxy: ServerProxyCapabilities,
+  ) {}
+
+  private mapSpeakerLabel(label?: string): number | undefined {
+    if (!label || label === 'PENDING') return undefined;
+    const existing = this.speakerMap.get(label);
+    if (existing) return existing;
+    const next = this.speakerMap.size + 1;
+    this.speakerMap.set(label, next);
+    return next;
+  }
+
+  async start({
+    onEvent,
+    onError,
+    onStatus,
+  }: {
+    onEvent: (ev: SttEvent) => void;
+    onError: (message: string) => void;
+    onStatus: (status: string) => void;
+  }): Promise<void> {
+    const key = this.settings.assemblyAiApiKey.trim();
+    if (!key && !this.proxy.hasAssemblyAi) {
+      onError('AssemblyAI API 키가 필요합니다. (무료 $50 크레딧 · 다화자 실시간 1위)');
+      return;
+    }
+    if (!this.stream) {
+      onError('오디오 스트림이 없습니다.');
+      return;
+    }
+
+    let token = '';
+    try {
+      const res = await fetch('/api/stt/assemblyai-token', {
+        method: 'POST',
+        headers: key ? { 'x-assemblyai-key': key } : undefined,
+      });
+      if (!res.ok) {
+        onError('AssemblyAI 임시 토큰 발급 실패 — API 키를 확인해 주세요.');
+        return;
+      }
+      const data = (await res.json()) as { token?: string };
+      token = data.token ?? '';
+    } catch {
+      onError('AssemblyAI 토큰 서버에 연결할 수 없습니다.');
+      return;
+    }
+    if (!token) {
+      onError('AssemblyAI 임시 토큰이 비어 있습니다.');
+      return;
+    }
+
+    const params = new URLSearchParams({
+      token,
+      sample_rate: '16000',
+      speech_model: 'assemblyai-stt-3-7-realtime',
+      speaker_labels: 'true',
+      format_turns: 'true',
+    });
+    if (this.contextTerms.length > 0) {
+      params.set('keyterms_prompt', JSON.stringify(this.contextTerms.slice(0, 100)));
+    }
+
+    const ws = new WebSocket(`wss://streaming.assemblyai.com/v3/ws?${params.toString()}`);
+    this.ws = ws;
+
+    ws.onopen = async () => {
+      onStatus('AssemblyAI STT-3.7-Realtime 연결됨');
+      if (!this.stream) return;
+      const ctx = new AudioContext();
+      this.audioCtx = ctx;
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+      const src = ctx.createMediaStreamSource(this.stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      this.processor = proc;
+
+      const ratio = ctx.sampleRate / 16000;
+      proc.onaudioprocess = (ev) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const outLen = Math.floor(input.length / ratio);
+        const pcm = new Int16Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const s0 = Math.floor(i * ratio);
+          const s1 = Math.min(input.length, Math.floor((i + 1) * ratio));
+          let acc = 0;
+          for (let j = s0; j < s1; j++) acc += input[j];
+          const v = Math.max(-1, Math.min(1, acc / Math.max(1, s1 - s0)));
+          pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+        }
+        ws.send(pcm.buffer);
+      };
+      src.connect(proc);
+      proc.connect(mute);
+      mute.connect(ctx.destination);
+    };
+
+    ws.onmessage = (msg) => {
+      try {
+        const data = JSON.parse(String(msg.data)) as {
+          type?: string;
+          transcript?: string;
+          end_of_turn?: boolean;
+          speaker_label?: string;
+          speaker_confidence?: number;
+          words?: Array<{ text?: string; word_is_final?: boolean; speaker?: string; confidence?: number }>;
+        };
+        if (data.type !== 'Turn' || !data.transcript?.trim()) return;
+
+        if (!data.end_of_turn) {
+          onEvent({
+            text: data.transcript.trim(),
+            isFinal: false,
+            confidence: 0.88,
+            speakerKey: this.mapSpeakerLabel(data.speaker_label),
+            timestampSec: Math.floor(this.getElapsedSec()),
+            providerId: 'assemblyai',
+          });
+          return;
+        }
+
+        const words = (data.words ?? []).filter((w) => w.word_is_final && w.text);
+        const runs: Array<{ sp?: string; texts: string[]; confSum: number; count: number }> = [];
+        for (const w of words) {
+          const sp = w.speaker && w.speaker !== 'PENDING' ? w.speaker : data.speaker_label;
+          if (runs.length > 0 && runs[runs.length - 1].sp === sp) {
+            runs[runs.length - 1].texts.push(w.text!);
+            runs[runs.length - 1].confSum += w.confidence ?? 0.9;
+            runs[runs.length - 1].count += 1;
+          } else {
+            runs.push({ sp, texts: [w.text!], confSum: w.confidence ?? 0.9, count: 1 });
+          }
+        }
+
+        if (runs.length > 1) {
+          for (const run of runs) {
+            const text = run.texts.join(' ').trim();
+            if (!text) continue;
+            onEvent({
+              text,
+              isFinal: true,
+              confidence: run.confSum / Math.max(1, run.count),
+              speakerKey: this.mapSpeakerLabel(run.sp),
+              timestampSec: Math.floor(this.getElapsedSec()),
+              providerId: 'assemblyai',
+            });
+          }
+        } else {
+          onEvent({
+            text: data.transcript.trim(),
+            isFinal: true,
+            confidence: data.speaker_confidence ?? 0.92,
+            speakerKey: this.mapSpeakerLabel(data.speaker_label),
+            timestampSec: Math.floor(this.getElapsedSec()),
+            providerId: 'assemblyai',
+          });
+        }
+      } catch {
+        // Ignore Begin/Termination/keepalive frames
+      }
+    };
+
+    ws.onerror = () => onError('AssemblyAI WebSocket 연결 실패');
+  }
+
+  updateContextTerms(terms: string[]): void {
+    this.contextTerms = terms;
+  }
+
+  stop(): void {
+    this.processor?.disconnect();
+    this.processor = null;
+    if (this.audioCtx) {
+      void this.audioCtx.close();
+      this.audioCtx = null;
+    }
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({ type: 'Terminate' }));
+        } catch {
+          // Ignore closing race
+        }
+      }
+      if (this.ws.readyState <= WebSocket.OPEN) this.ws.close();
+      this.ws = null;
+    }
+  }
+}
 /**
  * Soniox `stt-rt-v6` — Multilingual real-time STT with native code-switching,
  * streaming speaker diarization, and live glossary context hints.

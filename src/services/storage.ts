@@ -8,6 +8,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shadowProvider: 'none',
   language: 'auto',
   privacyMode: 'cloud',
+  assemblyAiApiKey: '',
   sonioxApiKey: '',
   elevenLabsApiKey: '',
   deepgramApiKey: '',

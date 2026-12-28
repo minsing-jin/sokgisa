@@ -203,6 +203,7 @@ export function App() {
           onEditBlock={s.editBlockInline}
           onApplyGlossary={s.applyGlossaryFix}
           onReassignSpeaker={s.reassignBlockSpeaker}
+          onSplitTurnAtTerm={s.splitBlockAtTerm}
           onResolveQuestion={s.resolveFocusQuestion}
           onInlinePopoverChange={setSpinePopOpen}
         />

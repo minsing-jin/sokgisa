@@ -33,11 +33,13 @@ interface LivingSpineProps {
   onEditBlock: (blockId: string, text: string) => void;
   onApplyGlossary: (wrong: string, right: string) => number;
   onReassignSpeaker: (blockId: string, speakerId: string, propagate?: boolean) => void;
+  onSplitTurnAtTerm: (blockId: string, term: string) => void;
   onResolveQuestion: (optionIndex: number) => void;
   onInlinePopoverChange: (open: boolean) => void;
 }
 
 interface WordPopoverState {
+  blockId: string;
   term: string;
   value: string;
   x: number;
@@ -75,6 +77,7 @@ export function LivingSpine({
   onEditBlock,
   onApplyGlossary,
   onReassignSpeaker,
+  onSplitTurnAtTerm,
   onResolveQuestion,
   onInlinePopoverChange,
 }: LivingSpineProps) {
@@ -145,14 +148,15 @@ export function LivingSpine({
     };
   }, [wordPop, speakerPop]);
 
-  const openWordFix = (rawToken: string, rect: DOMRect) => {
+  const openWordFix = (blockId: string, rawToken: string, rect: DOMRect) => {
     const clean = rawToken.replace(/^[.,!?'"]+|[.,!?'"]+$/g, '').trim();
     if (!clean) return;
     setSpeakerPop(null);
     setWordPop({
+      blockId,
       term: clean,
       value: clean,
-      x: Math.min(window.innerWidth - 264, Math.max(12, rect.left)),
+      x: Math.min(window.innerWidth - 280, Math.max(12, rect.left)),
       y: Math.min(window.innerHeight - 64, rect.bottom + 6),
     });
   };
@@ -177,7 +181,7 @@ export function LivingSpine({
     setWordPop(null);
   };
 
-  const renderClickableChunk = (chunk: string, keyPrefix: string) =>
+  const renderClickableChunk = (blockId: string, chunk: string, keyPrefix: string) =>
     chunk.split(/(\s+)/).map((tok, idx) => {
       if (/^\s+$/.test(tok) || tok.replace(/[.,!?'"]/g, '').length < 2) {
         return <span key={`${keyPrefix}-${idx}`}>{tok}</span>;
@@ -187,7 +191,7 @@ export function LivingSpine({
           type="button"
           key={`${keyPrefix}-${idx}`}
           className="spine-word"
-          onClick={(ev) => openWordFix(tok, ev.currentTarget.getBoundingClientRect())}
+          onClick={(ev) => openWordFix(blockId, tok, ev.currentTarget.getBoundingClientRect())}
         >
           {tok}
         </button>
@@ -214,7 +218,7 @@ export function LivingSpine({
     for (const span of block.flaggedSpans) {
       if (span.start < cursor) continue;
       if (span.start > cursor) {
-        parts.push(renderClickableChunk(block.text.slice(cursor, span.start), `${block.id}-${cursor}`));
+        parts.push(renderClickableChunk(block.id, block.text.slice(cursor, span.start), `${block.id}-${cursor}`));
       }
       const isFixed = span.kind === 'glossary-fixed';
       const isLow = span.kind === 'low-confidence';
@@ -223,7 +227,7 @@ export function LivingSpine({
           type="button"
           key={`${block.id}-sp-${span.start}`}
           className={isFixed ? 'term fixed' : isLow ? 'term' : 'spine-word'}
-          onClick={(ev) => openWordFix(span.term, ev.currentTarget.getBoundingClientRect())}
+          onClick={(ev) => openWordFix(block.id, span.term, ev.currentTarget.getBoundingClientRect())}
         >
           {span.term}
         </button>,
@@ -231,7 +235,7 @@ export function LivingSpine({
       cursor = span.end;
     }
     if (cursor < block.text.length) {
-      parts.push(renderClickableChunk(block.text.slice(cursor), `${block.id}-tail`));
+      parts.push(renderClickableChunk(block.id, block.text.slice(cursor), `${block.id}-tail`));
     }
     return parts;
   };
@@ -477,7 +481,7 @@ export function LivingSpine({
       {wordPop && (
         <form
           className="pop"
-          style={{ left: wordPop.x, top: wordPop.y }}
+          style={{ left: wordPop.x, top: wordPop.y, width: 276 }}
           onSubmit={submitWordFix}
         >
           <input
@@ -488,6 +492,18 @@ export function LivingSpine({
             autoComplete="off"
             aria-label="단어 교정"
           />
+          <button
+            type="button"
+            className="txt"
+            style={{ fontSize: 11, whiteSpace: 'nowrap' }}
+            title="이 단어부터 다음 화자 턴으로 분리"
+            onClick={() => {
+              onSplitTurnAtTerm(wordPop.blockId, wordPop.term);
+              setWordPop(null);
+            }}
+          >
+            화자분리
+          </button>
           <kbd>↵</kbd>
         </form>
       )}

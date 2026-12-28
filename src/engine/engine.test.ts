@@ -221,22 +221,23 @@ describe('Living Minutes Engine Invariants', () => {
 });
 
 describe('Multilingual SOTA STT Router & Focus Question', () => {
-  it('routes Korean/Multilingual to Soniox v6 and English to Deepgram Nova-3 when keys present', () => {
-    const withKeys = {
+  it('prioritizes AssemblyAI 3.7 #1 for multi-party meetings, falling back to Soniox (KO) / Deepgram (EN) / Local', () => {
+    const proxy = { hasAssemblyAi: false, hasOpenAi: true, hasOpenRouter: true };
+    const withAll = {
       ...DEFAULT_SETTINGS,
+      assemblyAiApiKey: 'aai_test',
       sonioxApiKey: 'sx_test',
       deepgramApiKey: 'dg_test',
     };
-    const koRoute = resolveSttRoute({ ...withKeys, language: 'ko' }, { hasOpenAi: true, hasOpenRouter: true });
-    expect(koRoute.primary).toBe('soniox');
+    expect(resolveSttRoute({ ...withAll, language: 'ko' }, proxy).primary).toBe('assemblyai');
+    expect(resolveSttRoute({ ...withAll, language: 'en' }, proxy).primary).toBe('assemblyai');
 
-    const enRoute = resolveSttRoute({ ...withKeys, language: 'en' }, { hasOpenAi: true, hasOpenRouter: true });
-    expect(enRoute.primary).toBe('deepgram');
+    const withoutAai = { ...withAll, assemblyAiApiKey: '' };
+    expect(resolveSttRoute({ ...withoutAai, language: 'ko' }, proxy).primary).toBe('soniox');
+    expect(resolveSttRoute({ ...withoutAai, language: 'en' }, proxy).primary).toBe('deepgram');
 
-    const localRoute = resolveSttRoute({ ...withKeys, privacyMode: 'local-only' }, { hasOpenAi: true, hasOpenRouter: true });
-    expect(localRoute.primary).toBe('whisperlivekit');
+    expect(resolveSttRoute({ ...withAll, privacyMode: 'local-only' }, proxy).primary).toBe('whisperlivekit');
   });
-
   it('builds a 1-2 digit Focus Question from an LLM semantic anomaly', () => {
     const block: MinutesBlock = {
       id: 'b-anom',

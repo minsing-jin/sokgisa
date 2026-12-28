@@ -65,6 +65,7 @@ export function useMeetingSession() {
   const [title, setTitle] = useState('회의록');
   const [settings, setSettingsState] = useState<AppSettings>(() => loadSettings());
   const [proxyCaps, setProxyCaps] = useState<ServerProxyCapabilities>({
+    hasAssemblyAi: false,
     hasOpenAi: false,
     hasOpenRouter: false,
   });
@@ -142,6 +143,7 @@ export function useMeetingSession() {
       .then((data: Partial<ServerProxyCapabilities> | null) => {
         if (data) {
           setProxyCaps({
+            hasAssemblyAi: Boolean(data.hasAssemblyAi),
             hasOpenAi: Boolean(data.hasOpenAi),
             hasOpenRouter: Boolean(data.hasOpenRouter),
           });
@@ -663,6 +665,53 @@ export function useMeetingSession() {
     [pushUndo, flashHighlight],
   );
 
+  const splitBlockAtTerm = useCallback(
+    (blockId: string, term: string) => {
+      const blk = blocksRef.current.find((b) => b.id === blockId);
+      if (!blk) return;
+      const idx = blk.text.indexOf(term);
+      if (idx <= 1) return;
+      const leftText = blk.text.slice(0, idx).trim();
+      const rightText = blk.text.slice(idx).trim();
+      if (!leftText || !rightText) return;
+
+      const curIdx = speakersRef.current.findIndex((s) => s.id === blk.speakerId);
+      const nextSp = speakersRef.current[(curIdx + 1) % Math.max(1, speakersRef.current.length)] ?? speakersRef.current[0];
+      pushUndo(`화자 턴 분리 → ${nextSp.name}`);
+
+      const secondId = `blk-split-${Date.now()}`;
+      const midTs = Math.floor((blk.timestampSec + blk.endSec) / 2);
+      const first: MinutesBlock = {
+        ...blk,
+        endSec: midTs,
+        rawText: leftText,
+        text: leftText,
+        flaggedSpans: detectFlaggedSpans(leftText, blk.confidence, glossaryRef.current),
+      };
+      const second: MinutesBlock = {
+        ...blk,
+        id: secondId,
+        timestampSec: midTs,
+        speakerId: nextSp.id,
+        rawText: rightText,
+        text: rightText,
+        provenance: 'verified',
+        flaggedSpans: detectFlaggedSpans(rightText, blk.confidence, glossaryRef.current),
+      };
+
+      setBlocks((prev) => {
+        const out: MinutesBlock[] = [];
+        for (const item of prev) {
+          if (item.id === blockId) out.push(first, second);
+          else out.push(item);
+        }
+        return out;
+      });
+      flashHighlight(secondId);
+    },
+    [pushUndo, flashHighlight],
+  );
+
   const renameSpeakerCluster = useCallback(
     (speakerId: string, newName: string) => {
       const trimmed = newName.trim();
@@ -1093,6 +1142,7 @@ export function useMeetingSession() {
     flagMoment,
     handleDigitKey,
     reassignBlockSpeaker,
+    splitBlockAtTerm,
     renameSpeakerCluster,
     submitComposer,
     applyDestructiveCommand,
