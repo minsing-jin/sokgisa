@@ -1,0 +1,143 @@
+export type MeetingPhase = 'live' | 'verify' | 'minutes';
+
+export type SttProviderId =
+  | 'demo'
+  | 'soniox'
+  | 'elevenlabs'
+  | 'openai'
+  | 'whisperlivekit'
+  | 'webspeech';
+
+export type Provenance = 'ai' | 'verified' | 'human';
+
+export interface SpeakerCluster {
+  id: string;
+  key: number; // 1..9 for listening-mode 1-key assignment
+  name: string;
+  isNamed: boolean;
+  sampleTimestampSec?: number;
+}
+
+export interface FlaggedSpan {
+  start: number;
+  end: number;
+  term: string;
+  kind: 'glossary-fixed' | 'entity' | 'number' | 'decision' | 'low-confidence';
+}
+
+export interface TranscriptUtterance {
+  id: string;
+  timestampSec: number;
+  endSec: number;
+  rawText: string;
+  text: string;
+  speakerId: string;
+  confidence: number;
+  isFinal: boolean;
+  flaggedSpans: FlaggedSpan[];
+}
+
+export interface MinutesBlock {
+  id: string;
+  timestampSec: number;
+  endSec: number;
+  speakerId: string;
+  agendaTitle: string;
+  isAgendaContinuation?: boolean;
+  rawText: string;
+  text: string;
+  status: 'forming' | 'settled';
+  provenance: Provenance; // ○ ai | ◐ verified | ● human (immutable)
+  confidence: number;
+  impactScore: number;
+  showAmberDot: boolean; // budgeted <= 1 per 2 min
+  flagged?: boolean; // ⚑ Space flag (backdated T-8s)
+  gapDetected?: boolean; // ▯ conservative audio-energy gap marker
+  pruned?: boolean; // `-` sigil soft-prune (undoable)
+  pendingRevision?: string; // off-screen LLM proposal (never mutates visible settled block)
+  revisedOnce?: boolean;
+  sourceUtteranceIds: string[];
+  flaggedSpans: FlaggedSpan[];
+}
+
+export interface LedgerItem {
+  id: string;
+  kind: 'decision' | 'action';
+  text: string;
+  timestampSec: number;
+  blockId?: string;
+  speakerId?: string;
+  provenance: Provenance;
+  confirmed: boolean;
+}
+
+export interface GlossaryEntry {
+  id: string;
+  wrong: string;
+  right: string;
+  appliedCount: number;
+  createdAt: number;
+}
+
+export type VerifyReason =
+  | 'flag'
+  | 'gap'
+  | 'decision'
+  | 'number'
+  | 'entity'
+  | 'low-confidence'
+  | 'speaker'
+  | 'revision';
+
+export interface VerifyCard {
+  id: string;
+  reason: VerifyReason;
+  blockId?: string;
+  timestampSec: number;
+  label: string;
+  quote: string;
+  draftText: string;
+  finalText: string;
+  impactScore: number;
+  status: 'pending' | 'confirmed' | 'edited' | 'skipped';
+  speakerId?: string;
+}
+
+export interface PreFlightConfig {
+  title: string;
+  attendeesRaw: string;
+  agendasRaw: string;
+  glossaryRaw: string;
+}
+
+export interface MinutesDocument {
+  title: string;
+  dateIso: string;
+  durationSec: number;
+  verifiedPercent: number;
+  blocks: MinutesBlock[];
+  decisions: LedgerItem[];
+  actions: LedgerItem[];
+  byAgenda: Array<{ agendaTitle: string; blocks: MinutesBlock[] }>;
+  glossary: GlossaryEntry[];
+  speakers: SpeakerCluster[];
+}
+
+export interface AppSettings {
+  provider: SttProviderId;
+  language: 'ko' | 'en' | 'ja';
+  sonioxApiKey: string;
+  elevenLabsApiKey: string;
+  openaiApiKey: string;
+  openaiBaseUrl: string;
+  openaiModel: string;
+  whisperLiveKitUrl: string;
+  captureTabAudio: boolean;
+}
+
+export function formatTime(sec: number): string {
+  const clamped = Math.max(0, Math.floor(sec));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
