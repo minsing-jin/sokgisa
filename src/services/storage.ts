@@ -1,16 +1,20 @@
 import type { AppSettings, GlossaryEntry } from '../types/meeting';
 
-const SETTINGS_KEY = 'sokgisa:settings:v2';
-const GLOSSARY_KEY = 'sokgisa:glossary:v2';
+const SETTINGS_KEY = 'sokgisa:settings:v3';
+const GLOSSARY_KEY = 'sokgisa:glossary:v3';
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  provider: 'demo',
-  language: 'ko',
+  provider: 'auto',
+  shadowProvider: 'none',
+  language: 'auto',
+  privacyMode: 'cloud',
   sonioxApiKey: '',
   elevenLabsApiKey: '',
+  deepgramApiKey: '',
   openaiApiKey: '',
-  openaiBaseUrl: 'https://api.openai.com/v1',
-  openaiModel: 'gpt-4o-mini',
+  openrouterApiKey: '',
+  llmBaseUrl: 'https://api.openai.com/v1',
+  llmModel: 'google/gemini-flash-latest',
   whisperLiveKitUrl: 'ws://127.0.0.1:8000/asr',
   captureTabAudio: false,
 };
@@ -29,7 +33,7 @@ export function saveSettings(settings: AppSettings): void {
   try {
     window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch {
-    // Ignore storage quota / private mode failures
+    // Ignore private-mode storage quota failures
   }
 }
 

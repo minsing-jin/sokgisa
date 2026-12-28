@@ -1,7 +1,7 @@
 /**
- * Bot-free local audio capture (microphone + optional browser tab/system audio
- * via getDisplayMedia) with continuous local Blob retention so ANY timestamp in
- * the notes or final minutes can replay a 3-5 second audio snippet instantaneously.
+ * Bot-free local audio capture (microphone + optional browser tab/system audio,
+ * OR a real local audio file streamed live through Web Audio into the exact same
+ * MediaStream pipeline for blind testing without any pre-transcribed JSON).
  */
 export class LocalAudioSession {
   private mediaRecorder: MediaRecorder | null = null;
@@ -10,10 +10,12 @@ export class LocalAudioSession {
   private chunks: Blob[] = [];
   private audioUrl: string | null = null;
   private externalUrl: string | null = null;
+  private ownsExternalUrl = false;
   private liveAudio: HTMLAudioElement | null = null;
   private player: HTMLAudioElement | null = null;
   private stopTimer: number | null = null;
   private startedAtMs = 0;
+
   async start(options: { captureTabAudio: boolean }): Promise<{
     stream: MediaStream;
     hasTabAudio: boolean;
@@ -34,12 +36,11 @@ export class LocalAudioSession {
     if (options.captureTabAudio && navigator.mediaDevices.getDisplayMedia) {
       try {
         const displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: true, // browsers require video:true to expose tab/system audio
+          video: true,
           audio: true,
         });
         this.streams.push(displayStream);
         const tabAudioTracks = displayStream.getAudioTracks();
-        // Drop video tracks immediately — we only want audio
         displayStream.getVideoTracks().forEach((t) => t.stop());
 
         if (tabAudioTracks.length > 0) {
@@ -53,7 +54,7 @@ export class LocalAudioSession {
           mixedStream = dest.stream;
         }
       } catch {
-        // User cancelled tab picker — gracefully continue with microphone only
+        // User cancelled tab picker — continue with microphone only
       }
     }
 
@@ -70,43 +71,54 @@ export class LocalAudioSession {
       mimeType ? { mimeType } : undefined,
     );
     this.mediaRecorder.ondataavailable = (ev) => {
-      if (ev.data.size > 0) {
-        this.chunks.push(ev.data);
-      }
+      if (ev.data.size > 0) this.chunks.push(ev.data);
     };
     this.mediaRecorder.start(1000);
     return { stream: mixedStream, hasTabAudio };
   }
-  async startExternalAudio(url: string, startSec = 0): Promise<boolean> {
+
+  /**
+   * Streams a real audio file (File or URL) live through AudioContext into a real
+   * MediaStream, feeding the EXACT same commercial STT adapters as a live mic!
+   * Zero pre-transcribed JSON; genuinely blind real-time transcription.
+   */
+  async startFromAudioFile(
+    source: File | string,
+    startSec = 0,
+  ): Promise<{ stream: MediaStream; url: string }> {
     this.dispose();
+    const url = typeof source === 'string' ? source : URL.createObjectURL(source);
     this.externalUrl = url;
+    this.ownsExternalUrl = typeof source !== 'string';
+
     const audio = new Audio(url);
+    audio.crossOrigin = 'anonymous';
     audio.preload = 'auto';
     this.liveAudio = audio;
-    try {
-      if (startSec > 0) {
-        const { promise, resolve } = Promise.withResolvers<void>();
-        audio.onloadedmetadata = () => {
-          audio.currentTime = startSec;
-          resolve();
-        };
-        audio.onerror = () => resolve();
-        await promise;
-      }
-      await audio.play();
-      this.startedAtMs = Date.now() - startSec * 1000;
-      return true;
-    } catch {
-      this.startedAtMs = Date.now() - startSec * 1000;
-      return false;
-    }
-  }
 
-  seekExternalAudio(sec: number): void {
-    if (this.liveAudio) {
-      this.liveAudio.currentTime = Math.max(0, sec);
+    const ctx = new AudioContext();
+    this.audioCtx = ctx;
+    const node = ctx.createMediaElementSource(audio);
+    const dest = ctx.createMediaStreamDestination();
+    node.connect(dest);
+    node.connect(ctx.destination); // user hears the real meeting audio live
+
+    if (startSec > 0) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      audio.onloadedmetadata = () => {
+        audio.currentTime = startSec;
+        resolve();
+      };
+      audio.onerror = () => resolve();
+      await promise;
     }
-    this.startedAtMs = Date.now() - Math.max(0, sec) * 1000;
+
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    await audio.play().catch(() => {});
+    this.startedAtMs = Date.now() - startSec * 1000;
+    return { stream: dest.stream, url };
   }
 
   getElapsedSec(): number {
@@ -132,10 +144,7 @@ export class LocalAudioSession {
     this.releaseStreams();
     return this.externalUrl ?? this.rebuildBlobUrl();
   }
-  /**
-   * Plays a short snippet centered around `timestampSec` (works BOTH during
-   * live recording for F1 3-second rewind and after the meeting ends).
-   */
+
   async playSnippet(
     timestampSec: number,
     durationSec = 4,
@@ -157,6 +166,7 @@ export class LocalAudioSession {
       };
       audio.onerror = () => reject(new Error('Audio snippet playback failed'));
       await promise;
+
       this.stopTimer = window.setTimeout(() => {
         this.stopPlayback();
         onEnd?.();
@@ -199,7 +209,11 @@ export class LocalAudioSession {
       URL.revokeObjectURL(this.audioUrl);
       this.audioUrl = null;
     }
+    if (this.externalUrl && this.ownsExternalUrl) {
+      URL.revokeObjectURL(this.externalUrl);
+    }
     this.externalUrl = null;
+    this.ownsExternalUrl = false;
     this.chunks = [];
     this.startedAtMs = 0;
   }

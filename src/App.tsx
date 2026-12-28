@@ -38,6 +38,10 @@ export function App() {
           return;
         }
         if (glossaryPopOpen || spinePopOpen) return;
+        if (s.phase === 'live' && s.focusQuestion) {
+          s.dismissFocusQuestion();
+          return;
+        }
         if (s.phase === 'live' && s.composerOpen) {
           s.setComposerOpen(false);
           s.setPendingDestructive(null);
@@ -75,7 +79,7 @@ export function App() {
 
       if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key >= '1' && e.key <= '9') {
         e.preventDefault();
-        s.assignSpeakerByKey(Number(e.key));
+        s.handleDigitKey(Number(e.key));
       }
     };
 
@@ -117,13 +121,13 @@ export function App() {
           </button>
 
           {/* Zone A: Text-only Roster Rail */}
-          <nav className={`rail${s.isRecording ? ' digits-bright' : ''}`} aria-label="참석자">
+          <nav className={`rail${s.isRecording && !s.focusQuestion ? ' digits-bright' : ''}`} aria-label="참석자">
             {s.speakers.slice(0, 8).map((sp) => (
               <button
                 type="button"
                 key={sp.id}
                 className={`rail-sp${sp.id === s.activeSpeakerId ? ' active' : ''}${sp.isNamed ? '' : ' unnamed'}`}
-                onClick={() => s.assignSpeakerByKey(sp.key)}
+                onClick={() => s.handleDigitKey(sp.key)}
                 title={`숫자 ${sp.key} 키로 화자 지정`}
               >
                 <span className="ord">{sp.key}</span>
@@ -182,6 +186,7 @@ export function App() {
           composerText={s.composerText}
           pendingDestructive={s.pendingDestructive}
           highlightedBlockId={s.highlightedBlockId}
+          focusQuestion={s.focusQuestion}
           errorMessage={s.errorMessage}
           onComposerChange={s.setComposerText}
           onComposerSubmit={() => s.submitComposer()}
@@ -198,6 +203,7 @@ export function App() {
           onEditBlock={s.editBlockInline}
           onApplyGlossary={s.applyGlossaryFix}
           onReassignSpeaker={s.reassignBlockSpeaker}
+          onResolveQuestion={s.resolveFocusQuestion}
           onInlinePopoverChange={setSpinePopOpen}
         />
       </section>
@@ -241,11 +247,18 @@ export function App() {
       <EnginePopover
         open={(readyStage || s.phase === 'live') && s.settingsOpen}
         settings={s.settings}
+        proxyCaps={s.proxyCaps}
+        routeDecision={s.routeDecision}
+        abStats={s.abStats}
         isRecording={s.isRecording}
         onChange={s.updateSettings}
         onStart={() => {
           setReadyStage(false);
           void s.startMeeting();
+        }}
+        onStartFile={(file) => {
+          setReadyStage(false);
+          void s.startMeetingFromAudioFile(file);
         }}
         onReset={s.resetMeeting}
         onClose={() => s.setSettingsOpen(false)}

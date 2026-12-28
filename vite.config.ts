@@ -1,8 +1,95 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
+/**
+ * Local dev-only server proxy so commercial SOTA STT (OpenAI gpt-4o-transcribe)
+ * and LLM (OpenRouter) can be exercised live without ever embedding API keys in
+ * client bundles or git. Never returns secret values to the browser.
+ */
+function localApiProxyPlugin(): Plugin {
+  return {
+    name: 'sokgisa-local-api-proxy',
+    configureServer(server) {
+      server.middlewares.use('/api/health', (_req, res) => {
+        const hasOpenAi = Boolean(process.env.OPENAI_API_KEY_REAL || process.env.OPENAI_API_KEY);
+        const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ hasOpenAi, hasOpenRouter }));
+      });
+
+      server.middlewares.use('/api/stt/openai', async (req, res) => {
+        const apiKey = process.env.OPENAI_API_KEY_REAL || process.env.OPENAI_API_KEY;
+        if (!apiKey) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({ error: 'OPENAI_API_KEY not configured on server' }));
+          return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const body = Buffer.concat(chunks);
+          const contentType = req.headers['content-type'] || 'multipart/form-data';
+          const upstream = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': contentType,
+            },
+            body,
+          });
+          res.statusCode = upstream.status;
+          res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/json');
+          res.end(Buffer.from(await upstream.arrayBuffer()));
+        } catch (err) {
+          res.statusCode = 502;
+          res.end(JSON.stringify({ error: String(err) }));
+        }
+      });
+
+      server.middlewares.use('/api/llm/chat', async (req, res) => {
+        const orKey = process.env.OPENROUTER_API_KEY;
+        const oaKey = process.env.OPENAI_API_KEY_REAL || process.env.OPENAI_API_KEY;
+        const useOpenRouter = Boolean(orKey);
+        const apiKey = orKey || oaKey;
+        if (!apiKey) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({ error: 'No LLM API key configured on server' }));
+          return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+          const endpoint = useOpenRouter
+            ? 'https://openrouter.ai/api/v1/chat/completions'
+            : 'https://api.openai.com/v1/chat/completions';
+          if (useOpenRouter && !String(parsed.model || '').includes('/')) {
+            parsed.model = 'google/gemini-flash-latest';
+          }
+          const upstream = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+              ...(useOpenRouter ? { 'HTTP-Referer': 'http://127.0.0.1:5173', 'X-Title': 'Sokgisa Copilot' } : {}),
+            },
+            body: JSON.stringify(parsed),
+          });
+          res.statusCode = upstream.status;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(Buffer.from(await upstream.arrayBuffer()));
+        } catch (err) {
+          res.statusCode = 502;
+          res.end(JSON.stringify({ error: String(err) }));
+        }
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), localApiProxyPlugin()],
   server: {
     port: 5173,
     host: '127.0.0.1',

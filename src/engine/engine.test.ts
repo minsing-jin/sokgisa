@@ -9,9 +9,12 @@ import {
   ingestUtteranceIntoBlocks,
   reassignSpeakerCluster,
 } from './livingMinutes';
-import { refineSpokenKoreanOffline } from './minutesRefiner';
+import { buildFocusQuestionFromAnomaly, refineSpokenKoreanOffline } from './minutesRefiner';
 import { buildRankedWrapUpQueue } from './verifyGate';
+import { resolveSttRoute } from '../services/sttRouter';
+import { DEFAULT_SETTINGS } from '../services/storage';
 import type { MinutesBlock, SpeakerCluster, TranscriptUtterance } from '../types/meeting';
+
 const SPEAKERS: SpeakerCluster[] = [
   { id: 'sp-1', key: 1, name: '화자 1', isNamed: false },
   { id: 'sp-2', key: 2, name: '화자 2', isNamed: false },
@@ -214,5 +217,49 @@ describe('Living Minutes Engine Invariants', () => {
     expect(refined).not.toMatch(/^네,/);
     expect(refined).not.toContain('되게');
     expect(refined).toContain('마주쳤어요');
+  });
+});
+
+describe('Multilingual SOTA STT Router & Focus Question', () => {
+  it('routes Korean/Multilingual to Soniox v6 and English to Deepgram Nova-3 when keys present', () => {
+    const withKeys = {
+      ...DEFAULT_SETTINGS,
+      sonioxApiKey: 'sx_test',
+      deepgramApiKey: 'dg_test',
+    };
+    const koRoute = resolveSttRoute({ ...withKeys, language: 'ko' }, { hasOpenAi: true, hasOpenRouter: true });
+    expect(koRoute.primary).toBe('soniox');
+
+    const enRoute = resolveSttRoute({ ...withKeys, language: 'en' }, { hasOpenAi: true, hasOpenRouter: true });
+    expect(enRoute.primary).toBe('deepgram');
+
+    const localRoute = resolveSttRoute({ ...withKeys, privacyMode: 'local-only' }, { hasOpenAi: true, hasOpenRouter: true });
+    expect(localRoute.primary).toBe('whisperlivekit');
+  });
+
+  it('builds a 1-2 digit Focus Question from an LLM semantic anomaly', () => {
+    const block: MinutesBlock = {
+      id: 'b-anom',
+      timestampSec: 140,
+      endSec: 145,
+      speakerId: 'sp-1',
+      agendaTitle: '증언',
+      rawText: '높은 분을 많이 맞으셨어요.',
+      text: '높은 분을 많이 맞으셨어요.',
+      status: 'settled',
+      provenance: 'ai',
+      confidence: 0.78,
+      impactScore: 50,
+      showAmberDot: false,
+      sourceUtteranceIds: [],
+      flaggedSpans: [],
+    };
+    const q = buildFocusQuestionFromAnomaly(block, {
+      wrongSpan: '맞으셨어요',
+      suggestedFix: '마주쳤어요',
+      gist: '문맥오류',
+    });
+    expect(q.options.map((o) => o.value)).toEqual(['마주쳤어요', '맞으셨어요']);
+    expect(q.targetSpan).toBe('맞으셨어요');
   });
 });

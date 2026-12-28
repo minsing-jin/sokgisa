@@ -1,4 +1,9 @@
-import type { AppSettings, SttProviderId } from '../types/meeting';
+import type {
+  AppSettings,
+  ConcreteSttProviderId,
+  LanguageCode,
+} from '../types/meeting';
+import type { ServerProxyCapabilities } from './sttRouter';
 
 export interface SttEvent {
   text: string;
@@ -6,26 +11,12 @@ export interface SttEvent {
   confidence: number;
   speakerKey?: number;
   timestampSec: number;
-}
-
-export interface DemoWord {
-  word: string;
-  start: number;
-  end: number;
-  probability?: number;
-}
-
-export interface DemoSegment {
-  start: number;
-  end: number;
-  text: string;
-  confidence: number;
-  speakerKey?: number;
-  words?: DemoWord[];
+  providerId: ConcreteSttProviderId;
+  latencyMs?: number;
 }
 
 export interface SttAdapter {
-  readonly id: SttProviderId;
+  readonly id: ConcreteSttProviderId;
   start(callbacks: {
     onEvent: (ev: SttEvent) => void;
     onError: (message: string) => void;
@@ -52,163 +43,39 @@ interface SpeechRecognitionLike {
   stop(): void;
 }
 
-const FALLBACK_SOTA_DEMO: DemoSegment[] = [
-  {
-    start: 1,
-    end: 5,
-    speakerKey: 1,
-    confidence: 0.94,
-    text: '2분기 인프라 예산 회의 시작하겠습니다. 지난주 백본단 BGP 장애 건부터 짚겠습니다.',
-  },
-  {
-    start: 6,
-    end: 12,
-    speakerKey: 2,
-    confidence: 0.72,
-    text: '어제 백본단 BGP 세션 플랩핑으로 트래픽 우회 처리했고요. 다만 원거리 회선 이슈가 남아 있습니다.',
-  },
-  {
-    start: 13,
-    end: 19,
-    speakerKey: 1,
-    confidence: 0.92,
-    text: '2분기 예산은 2억 원으로 동결하고 신규 서버 증설은 이번 분기 보류로 정리하겠습니다.',
-  },
-  {
-    start: 20,
-    end: 26,
-    speakerKey: 2,
-    confidence: 0.89,
-    text: '금요일 오후 3시까지 백본단 BGP 점검 완료해서 팀에 공유드리겠습니다.',
-  },
-];
-
 /**
- * 2026 Korean SOTA STT Adapter Registry:
- * - `soniox`         : #1 Korean streaming STT (stt-rt-v6, 4.2% CER, 27ms finalize, diarization + context)
- * - `elevenlabs`     : #2 Korean streaming STT (Scribe v2 Realtime, 4.5% CER)
- * - `openai`         : OpenAI Realtime Transcription (gpt-4o-transcribe, 4.9% CER)
- * - `whisperlivekit` : Self-hosted local SOTA (WhisperLiveKit / Nemotron-3-Diarization + Qwen3-ASR / Transcribe 2)
- * - `webspeech`      : Free zero-key browser fallback
- * - `demo`           : Real local Whisper large-v3-turbo 3-min hearing audio when present, else fallback
+ * Pure real-time commercial + self-hosted SOTA STT adapters.
+ * ZERO pre-transcribed demo data; every provider processes genuine live audio.
  */
-export function createSttAdapter(
+export function createConcreteSttAdapter(
+  providerId: ConcreteSttProviderId,
   settings: AppSettings,
   stream: MediaStream | null,
   getElapsedSec: () => number,
-  demoSegments?: DemoSegment[],
+  proxy: ServerProxyCapabilities,
 ): SttAdapter {
-  switch (settings.provider) {
+  switch (providerId) {
     case 'soniox':
       return new SonioxRealtimeAdapter(settings, stream, getElapsedSec);
     case 'elevenlabs':
       return new ElevenLabsScribeAdapter(settings, stream, getElapsedSec);
+    case 'deepgram':
+      return new DeepgramNova3Adapter(settings, stream, getElapsedSec);
     case 'openai':
-      return new OpenAiTranscribeAdapter(settings, stream, getElapsedSec);
+      return new OpenAiTranscribeAdapter(settings, stream, getElapsedSec, proxy);
     case 'whisperlivekit':
       return new WhisperLiveKitAdapter(settings, stream, getElapsedSec);
     case 'webspeech':
       return new WebSpeechAdapter(settings.language, getElapsedSec);
-    case 'demo':
-    default:
-      return new DemoSttAdapter(getElapsedSec, demoSegments ?? FALLBACK_SOTA_DEMO);
-  }
-}
-
-class DemoSttAdapter implements SttAdapter {
-  readonly id: SttProviderId = 'demo';
-  private pollId: number | null = null;
-
-  constructor(
-    private readonly getElapsedSec: () => number,
-    private readonly segments: DemoSegment[],
-  ) {}
-
-  async start({
-    onEvent,
-    onStatus,
-  }: {
-    onEvent: (ev: SttEvent) => void;
-    onError: (message: string) => void;
-    onStatus: (status: string) => void;
-  }): Promise<void> {
-    onStatus('Whisper large-v3-turbo 실전 데모');
-    const STREAM_LAG_SEC = 0.45;
-    const emittedFinal = new Set<number>();
-    let lastInterimText = '';
-
-    const initialSec = this.getElapsedSec();
-    this.segments.forEach((seg, idx) => {
-      if (seg.end < initialSec - 0.5) emittedFinal.add(idx);
-    });
-
-    this.pollId = window.setInterval(() => {
-      const now = this.getElapsedSec();
-      for (let i = 0; i < this.segments.length; i++) {
-        if (emittedFinal.has(i)) continue;
-        const seg = this.segments[i];
-        if (now >= seg.end + STREAM_LAG_SEC) {
-          if (now - seg.end > 8) {
-            emittedFinal.add(i);
-            continue;
-          }
-          emittedFinal.add(i);
-          lastInterimText = '';
-          onEvent({
-            text: seg.text,
-            isFinal: true,
-            confidence: seg.confidence,
-            speakerKey: seg.speakerKey,
-            timestampSec: Math.floor(seg.start),
-          });
-        } else if (now >= seg.start + STREAM_LAG_SEC) {
-          // Reveal ONLY words whose spoken end-time has already passed (+ ASR lag)
-          let partial = '';
-          if (seg.words && seg.words.length > 0) {
-            partial = seg.words
-              .filter((w) => now >= w.end + STREAM_LAG_SEC)
-              .map((w) => w.word)
-              .join('')
-              .trim();
-          } else {
-            const dur = Math.max(0.5, seg.end - seg.start);
-            const frac = Math.max(0, Math.min(1, (now - seg.start - STREAM_LAG_SEC) / dur));
-            const words = seg.text.split(/\s+/);
-            const count = Math.floor(words.length * frac);
-            partial = words.slice(0, count).join(' ');
-          }
-          if (partial && partial !== lastInterimText) {
-            lastInterimText = partial;
-            onEvent({
-              text: partial,
-              isFinal: false,
-              confidence: seg.confidence,
-              speakerKey: seg.speakerKey,
-              timestampSec: Math.floor(seg.start),
-            });
-          }
-          break; // only stream the active segment
-        }
-      }
-    }, 100);
-  }
-
-  updateContextTerms(): void {}
-
-  stop(): void {
-    if (this.pollId !== null) {
-      window.clearInterval(this.pollId);
-      this.pollId = null;
-    }
   }
 }
 
 /**
- * Soniox Real-Time WebSocket API (`stt-rt-v6` / `stt-rt-v5` — #1 Korean CER 4.2%).
- * Supports native streaming speaker diarization + custom domain context terms.
+ * Soniox `stt-rt-v6` — Multilingual real-time STT with native code-switching,
+ * streaming speaker diarization, and live glossary context hints.
  */
 class SonioxRealtimeAdapter implements SttAdapter {
-  readonly id: SttProviderId = 'soniox';
+  readonly id: ConcreteSttProviderId = 'soniox';
   private ws: WebSocket | null = null;
   private audioCtx: AudioContext | null = null;
   private processor: ScriptProcessorNode | null = null;
@@ -230,11 +97,11 @@ class SonioxRealtimeAdapter implements SttAdapter {
     onStatus: (status: string) => void;
   }): Promise<void> {
     if (!this.settings.sonioxApiKey.trim()) {
-      onError('Soniox API 키를 입력해 주세요. (2026 한국어 실시간 1위 · CER 4.2%)');
+      onError('Soniox API 키가 필요합니다.');
       return;
     }
     if (!this.stream) {
-      onError('마이크 오디오 스트림이 필요합니다.');
+      onError('오디오 스트림이 없습니다.');
       return;
     }
 
@@ -243,6 +110,10 @@ class SonioxRealtimeAdapter implements SttAdapter {
 
     ws.onopen = () => {
       onStatus('Soniox stt-rt-v6 연결됨');
+      const hints =
+        this.settings.language === 'auto'
+          ? ['ko', 'en', 'ja', 'zh']
+          : [this.settings.language, 'en'];
       ws.send(
         JSON.stringify({
           api_key: this.settings.sonioxApiKey.trim(),
@@ -250,7 +121,7 @@ class SonioxRealtimeAdapter implements SttAdapter {
           audio_format: 'pcm_s16le',
           sample_rate: 16000,
           num_channels: 1,
-          language_hints: [this.settings.language, 'en'],
+          language_hints: hints,
           enable_speaker_diarization: true,
           context: this.contextTerms.join(', '),
         }),
@@ -274,8 +145,6 @@ class SonioxRealtimeAdapter implements SttAdapter {
           return;
         }
         const tokens = data.tokens ?? [];
-        if (tokens.length === 0) return;
-
         const finalTokens = tokens.filter((t) => t.is_final);
         const interimTokens = tokens.filter((t) => !t.is_final);
 
@@ -296,6 +165,7 @@ class SonioxRealtimeAdapter implements SttAdapter {
               confidence: avgConf,
               speakerKey,
               timestampSec: Math.floor(this.getElapsedSec()),
+              providerId: 'soniox',
             });
           }
         } else if (interimTokens.length > 0) {
@@ -306,6 +176,7 @@ class SonioxRealtimeAdapter implements SttAdapter {
               isFinal: false,
               confidence: 0.85,
               timestampSec: Math.floor(this.getElapsedSec()),
+              providerId: 'soniox',
             });
           }
         }
@@ -314,7 +185,7 @@ class SonioxRealtimeAdapter implements SttAdapter {
       }
     };
 
-    ws.onerror = () => onError('Soniox WebSocket 연결 실패 — API 키와 네트워크를 확인해 주세요.');
+    ws.onerror = () => onError('Soniox WebSocket 연결 실패');
   }
 
   private pipePcm16(stream: MediaStream, ws: WebSocket): void {
@@ -348,18 +219,109 @@ class SonioxRealtimeAdapter implements SttAdapter {
       void this.audioCtx.close();
       this.audioCtx = null;
     }
-    if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
-      this.ws.close();
-    }
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) this.ws.close();
     this.ws = null;
   }
 }
 
 /**
- * ElevenLabs Scribe v2 Realtime WebSocket (#2 Korean CER 4.5%).
+ * Deepgram `nova-3` — Low-latency multilingual streaming STT with diarization
+ * (preferred route for EN/ES/DE/FR meetings).
+ */
+class DeepgramNova3Adapter implements SttAdapter {
+  readonly id: ConcreteSttProviderId = 'deepgram';
+  private ws: WebSocket | null = null;
+  private recorder: MediaRecorder | null = null;
+
+  constructor(
+    private readonly settings: AppSettings,
+    private readonly stream: MediaStream | null,
+    private readonly getElapsedSec: () => number,
+  ) {}
+
+  async start({
+    onEvent,
+    onError,
+    onStatus,
+  }: {
+    onEvent: (ev: SttEvent) => void;
+    onError: (message: string) => void;
+    onStatus: (status: string) => void;
+  }): Promise<void> {
+    if (!this.settings.deepgramApiKey.trim()) {
+      onError('Deepgram API 키가 필요합니다.');
+      return;
+    }
+    if (!this.stream) {
+      onError('오디오 스트림이 없습니다.');
+      return;
+    }
+
+    const langParam = this.settings.language === 'auto' ? 'multi' : this.settings.language;
+    const url = `wss://api.deepgram.com/v1/listen?model=nova-3&language=${encodeURIComponent(langParam)}&smart_format=true&diarize=true&interim_results=true`;
+    const ws = new WebSocket(url, ['token', this.settings.deepgramApiKey.trim()]);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      onStatus('Deepgram Nova-3 연결됨');
+      if (!this.stream) return;
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : 'audio/webm';
+      this.recorder = new MediaRecorder(this.stream, { mimeType });
+      this.recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) ws.send(ev.data);
+      };
+      this.recorder.start(250);
+    };
+
+    ws.onmessage = (msg) => {
+      try {
+        const data = JSON.parse(String(msg.data)) as {
+          is_final?: boolean;
+          channel?: {
+            alternatives?: Array<{
+              transcript?: string;
+              confidence?: number;
+              words?: Array<{ speaker?: number }>;
+            }>;
+          };
+        };
+        const alt = data.channel?.alternatives?.[0];
+        const text = alt?.transcript?.trim();
+        if (!text) return;
+        const sp = alt?.words?.[0]?.speaker;
+        onEvent({
+          text,
+          isFinal: Boolean(data.is_final),
+          confidence: alt?.confidence ?? 0.88,
+          speakerKey: typeof sp === 'number' ? sp + 1 : undefined,
+          timestampSec: Math.floor(this.getElapsedSec()),
+          providerId: 'deepgram',
+        });
+      } catch {
+        // Ignore keepalive frames
+      }
+    };
+
+    ws.onerror = () => onError('Deepgram Nova-3 WebSocket 연결 실패');
+  }
+
+  updateContextTerms(): void {}
+
+  stop(): void {
+    if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
+    this.recorder = null;
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) this.ws.close();
+    this.ws = null;
+  }
+}
+
+/**
+ * ElevenLabs `scribe_v2_realtime` multilingual WebSocket adapter.
  */
 class ElevenLabsScribeAdapter implements SttAdapter {
-  readonly id: SttProviderId = 'elevenlabs';
+  readonly id: ConcreteSttProviderId = 'elevenlabs';
   private ws: WebSocket | null = null;
   private audioCtx: AudioContext | null = null;
   private processor: ScriptProcessorNode | null = null;
@@ -380,15 +342,19 @@ class ElevenLabsScribeAdapter implements SttAdapter {
     onStatus: (status: string) => void;
   }): Promise<void> {
     if (!this.settings.elevenLabsApiKey.trim()) {
-      onError('ElevenLabs API 키를 입력해 주세요. (Scribe v2 Realtime · CER 4.5%)');
+      onError('ElevenLabs API 키가 필요합니다.');
       return;
     }
     if (!this.stream) {
-      onError('마이크 오디오 스트림이 필요합니다.');
+      onError('오디오 스트림이 없습니다.');
       return;
     }
 
-    const url = `wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&language_code=${encodeURIComponent(this.settings.language)}`;
+    const langQuery =
+      this.settings.language === 'auto'
+        ? ''
+        : `&language_code=${encodeURIComponent(this.settings.language)}`;
+    const url = `wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime${langQuery}`;
     const ws = new WebSocket(url, ['xi-api-key', this.settings.elevenLabsApiKey.trim()]);
     this.ws = ws;
 
@@ -431,6 +397,7 @@ class ElevenLabsScribeAdapter implements SttAdapter {
             isFinal: true,
             confidence: 0.91,
             timestampSec: Math.floor(this.getElapsedSec()),
+            providerId: 'elevenlabs',
           });
         } else if (data.message_type === 'partial_transcript') {
           onEvent({
@@ -438,6 +405,7 @@ class ElevenLabsScribeAdapter implements SttAdapter {
             isFinal: false,
             confidence: 0.85,
             timestampSec: Math.floor(this.getElapsedSec()),
+            providerId: 'elevenlabs',
           });
         }
       } catch {
@@ -445,7 +413,7 @@ class ElevenLabsScribeAdapter implements SttAdapter {
       }
     };
 
-    ws.onerror = () => onError('ElevenLabs Scribe v2 연결 실패 — 키 권한 또는 CORS 프록시를 확인해 주세요.');
+    ws.onerror = () => onError('ElevenLabs Scribe v2 연결 실패');
   }
 
   updateContextTerms(): void {}
@@ -457,19 +425,17 @@ class ElevenLabsScribeAdapter implements SttAdapter {
       void this.audioCtx.close();
       this.audioCtx = null;
     }
-    if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
-      this.ws.close();
-    }
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) this.ws.close();
     this.ws = null;
   }
 }
 
 /**
- * OpenAI `gpt-4o-transcribe` chunked transcription adapter (CER 4.9%, BYOK).
- * Uses 5-second rolling audio chunks with dynamic prompt glossary conditioning.
+ * OpenAI `gpt-4o-transcribe` live rolling-chunk adapter (multilingual + live
+ * prompt glossary biasing). Supports direct BYOK key or local dev proxy `/api/stt/openai`.
  */
 class OpenAiTranscribeAdapter implements SttAdapter {
-  readonly id: SttProviderId = 'openai';
+  readonly id: ConcreteSttProviderId = 'openai';
   private recorder: MediaRecorder | null = null;
   private contextTerms: string[] = [];
   private active = false;
@@ -478,6 +444,7 @@ class OpenAiTranscribeAdapter implements SttAdapter {
     private readonly settings: AppSettings,
     private readonly stream: MediaStream | null,
     private readonly getElapsedSec: () => number,
+    private readonly proxy: ServerProxyCapabilities,
   ) {}
 
   async start({
@@ -489,22 +456,28 @@ class OpenAiTranscribeAdapter implements SttAdapter {
     onError: (message: string) => void;
     onStatus: (status: string) => void;
   }): Promise<void> {
-    if (!this.settings.openaiApiKey.trim()) {
-      onError('OpenAI API 키를 입력해 주세요. (gpt-4o-transcribe · CER 4.9%)');
+    const directKey = this.settings.openaiApiKey.trim();
+    if (!directKey && !this.proxy.hasOpenAi) {
+      onError('OpenAI API 키가 필요합니다.');
       return;
     }
     if (!this.stream) {
-      onError('마이크 오디오 스트림이 필요합니다.');
+      onError('오디오 스트림이 없습니다.');
       return;
     }
 
     this.active = true;
-    const baseUrl = (this.settings.openaiBaseUrl.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
-    onStatus('OpenAI gpt-4o-transcribe 연결됨');
+    const endpoint = directKey
+      ? 'https://api.openai.com/v1/audio/transcriptions'
+      : '/api/stt/openai';
+    onStatus('OpenAI gpt-4o-transcribe 실시간 연결됨');
 
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
-      : 'audio/webm';
+      : MediaRecorder.isTypeSupported('audio/mp4')
+        ? 'audio/mp4'
+        : 'audio/webm';
+    const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
 
     const recordChunk = () => {
       if (!this.active || !this.stream) return;
@@ -519,18 +492,21 @@ class OpenAiTranscribeAdapter implements SttAdapter {
       rec.onstop = async () => {
         if (this.active) recordChunk();
         if (chunks.length === 0) return;
+        const tReq = performance.now();
         const blob = new Blob(chunks, { type: mimeType });
         const form = new FormData();
-        form.append('file', blob, 'chunk.webm');
+        form.append('file', blob, `chunk.${ext}`);
         form.append('model', 'gpt-4o-transcribe');
-        form.append('language', this.settings.language);
+        if (this.settings.language !== 'auto') {
+          form.append('language', this.settings.language);
+        }
         if (this.contextTerms.length > 0) {
           form.append('prompt', this.contextTerms.join(', '));
         }
         try {
-          const res = await fetch(`${baseUrl}/audio/transcriptions`, {
+          const res = await fetch(endpoint, {
             method: 'POST',
-            headers: { Authorization: `Bearer ${this.settings.openaiApiKey.trim()}` },
+            headers: directKey ? { Authorization: `Bearer ${directKey}` } : undefined,
             body: form,
           });
           if (!res.ok) return;
@@ -542,17 +518,19 @@ class OpenAiTranscribeAdapter implements SttAdapter {
               isFinal: true,
               confidence: 0.9,
               timestampSec: chunkStartSec,
+              providerId: 'openai',
+              latencyMs: Math.round(performance.now() - tReq),
             });
           }
         } catch {
-          // Transient network hiccup; next chunk retries automatically
+          // Retry automatically on next chunk
         }
       };
 
       rec.start();
       window.setTimeout(() => {
         if (rec.state !== 'inactive') rec.stop();
-      }, 5000);
+      }, 6000);
     };
 
     recordChunk();
@@ -564,19 +542,13 @@ class OpenAiTranscribeAdapter implements SttAdapter {
 
   stop(): void {
     this.active = false;
-    if (this.recorder && this.recorder.state !== 'inactive') {
-      this.recorder.stop();
-    }
+    if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
     this.recorder = null;
   }
 }
 
-/**
- * Self-hosted local SOTA WebSocket adapter (`WhisperLiveKit` / local FastAPI
- * serving NVIDIA Nemotron-3-Diarization + Cohere Transcribe 2 / Qwen3-ASR 1.7B).
- */
 class WhisperLiveKitAdapter implements SttAdapter {
-  readonly id: SttProviderId = 'whisperlivekit';
+  readonly id: ConcreteSttProviderId = 'whisperlivekit';
   private ws: WebSocket | null = null;
   private recorder: MediaRecorder | null = null;
   private contextTerms: string[] = [];
@@ -597,7 +569,7 @@ class WhisperLiveKitAdapter implements SttAdapter {
     onStatus: (status: string) => void;
   }): Promise<void> {
     if (!this.stream) {
-      onError('로컬 마이크 스트림이 필요합니다.');
+      onError('로컬 오디오 스트림이 필요합니다.');
       return;
     }
 
@@ -611,13 +583,11 @@ class WhisperLiveKitAdapter implements SttAdapter {
     this.ws = ws;
 
     ws.onopen = () => {
-      onStatus('로컬 SOTA STT(WhisperLiveKit/Nemotron-3) 연결됨');
+      onStatus('로컬 SOTA STT 연결됨');
       if (!this.stream) return;
       this.recorder = new MediaRecorder(this.stream, { mimeType: 'audio/webm' });
       this.recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-          ws.send(ev.data);
-        }
+        if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) ws.send(ev.data);
       };
       this.recorder.start(300);
     };
@@ -640,6 +610,7 @@ class WhisperLiveKitAdapter implements SttAdapter {
             confidence: 0.9,
             speakerKey: parsedSpeaker,
             timestampSec: Math.floor(this.getElapsedSec()),
+            providerId: 'whisperlivekit',
           });
         } else if (data.buffer_transcription?.trim()) {
           onEvent({
@@ -647,6 +618,7 @@ class WhisperLiveKitAdapter implements SttAdapter {
             isFinal: false,
             confidence: 0.8,
             timestampSec: Math.floor(this.getElapsedSec()),
+            providerId: 'whisperlivekit',
           });
         }
       } catch {
@@ -654,8 +626,7 @@ class WhisperLiveKitAdapter implements SttAdapter {
       }
     };
 
-    ws.onerror = () =>
-      onError(`로컬 STT(${baseUrl}) 연결 실패 — 로컬 서버가 실행 중인지 확인해 주세요.`);
+    ws.onerror = () => onError(`로컬 STT(${baseUrl}) 연결 실패`);
   }
 
   updateContextTerms(terms: string[]): void {
@@ -670,24 +641,20 @@ class WhisperLiveKitAdapter implements SttAdapter {
   }
 
   stop(): void {
-    if (this.recorder && this.recorder.state !== 'inactive') {
-      this.recorder.stop();
-    }
+    if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
     this.recorder = null;
-    if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
-      this.ws.close();
-    }
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) this.ws.close();
     this.ws = null;
   }
 }
 
 class WebSpeechAdapter implements SttAdapter {
-  readonly id: SttProviderId = 'webspeech';
+  readonly id: ConcreteSttProviderId = 'webspeech';
   private recognition: SpeechRecognitionLike | null = null;
   private stopped = false;
 
   constructor(
-    private readonly language: 'ko' | 'en' | 'ja',
+    private readonly language: LanguageCode,
     private readonly getElapsedSec: () => number,
   ) {}
 
@@ -706,14 +673,19 @@ class WebSpeechAdapter implements SttAdapter {
     };
     const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!Ctor) {
-      onError('이 브라우저는 Web Speech를 지원하지 않습니다. Soniox·ElevenLabs·로컬 STT를 선택해 주세요.');
+      onError('이 브라우저는 Web Speech를 지원하지 않습니다. 상용 SOTA API 키를 입력해 주세요.');
       return;
     }
 
-    const localeMap: Record<'ko' | 'en' | 'ja', string> = {
+    const localeMap: Record<LanguageCode, string> = {
+      auto: 'ko-KR',
       ko: 'ko-KR',
       en: 'en-US',
       ja: 'ja-JP',
+      zh: 'zh-CN',
+      es: 'es-ES',
+      de: 'de-DE',
+      fr: 'fr-FR',
     };
 
     this.stopped = false;
@@ -732,6 +704,7 @@ class WebSpeechAdapter implements SttAdapter {
           isFinal: res.isFinal,
           confidence: res[0]?.confidence || 0.85,
           timestampSec: Math.floor(this.getElapsedSec()),
+          providerId: 'webspeech',
         });
       }
     };
@@ -747,7 +720,7 @@ class WebSpeechAdapter implements SttAdapter {
         try {
           rec.start();
         } catch {
-          // Ignore restart race
+          // Ignore transient restart race
         }
       }
     };

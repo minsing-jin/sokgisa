@@ -1,18 +1,23 @@
 export type MeetingPhase = 'live' | 'verify' | 'minutes';
 
 export type SttProviderId =
-  | 'demo'
+  | 'auto'
   | 'soniox'
   | 'elevenlabs'
   | 'openai'
+  | 'deepgram'
   | 'whisperlivekit'
   | 'webspeech';
+
+export type ConcreteSttProviderId = Exclude<SttProviderId, 'auto'>;
+
+export type LanguageCode = 'auto' | 'ko' | 'en' | 'ja' | 'zh' | 'es' | 'de' | 'fr';
 
 export type Provenance = 'ai' | 'verified' | 'human';
 
 export interface SpeakerCluster {
   id: string;
-  key: number; // 1..9 for listening-mode 1-key assignment
+  key: number; // 1..9
   name: string;
   isNamed: boolean;
   sampleTimestampSec?: number;
@@ -34,7 +39,24 @@ export interface TranscriptUtterance {
   speakerId: string;
   confidence: number;
   isFinal: boolean;
+  providerId?: ConcreteSttProviderId;
+  latencyMs?: number;
   flaggedSpans: FlaggedSpan[];
+}
+
+export type FocusQuestionKind = 'risk' | 'term' | 'who' | 'flag' | 'gap';
+
+export interface FocusQuestion {
+  id: string;
+  kind: FocusQuestionKind;
+  blockId: string;
+  timestampSec: number;
+  gist: string; // concise 2-6 char label in ledger
+  targetSpan?: string; // word/phrase to swap if kind is term/risk
+  options: Array<{ label: string; value: string }>;
+  origin: 'ai' | 'human';
+  createdAtMs: number;
+  state: 'open' | 'resolved' | 'dismissed' | 'expired';
 }
 
 export interface MinutesBlock {
@@ -50,11 +72,11 @@ export interface MinutesBlock {
   provenance: Provenance; // ○ ai | ◐ verified | ● human (immutable)
   confidence: number;
   impactScore: number;
-  showAmberDot: boolean; // budgeted <= 1 per 2 min
-  flagged?: boolean; // ⚑ Space flag (backdated T-8s)
-  gapDetected?: boolean; // ▯ conservative audio-energy gap marker
-  pruned?: boolean; // `-` sigil soft-prune (undoable)
-  pendingRevision?: string; // off-screen LLM proposal (never mutates visible settled block)
+  showAmberDot: boolean;
+  flagged?: boolean;
+  gapDetected?: boolean;
+  pruned?: boolean;
+  pendingRevision?: string;
   revisedOnce?: boolean;
   sourceUtteranceIds: string[];
   flaggedSpans: FlaggedSpan[];
@@ -110,6 +132,14 @@ export interface PreFlightConfig {
   glossaryRaw: string;
 }
 
+export interface AbProviderStats {
+  providerId: ConcreteSttProviderId;
+  utterances: number;
+  avgConfidence: number;
+  avgLatencyMs: number;
+  lastSample: string;
+}
+
 export interface MinutesDocument {
   title: string;
   dateIso: string;
@@ -125,12 +155,16 @@ export interface MinutesDocument {
 
 export interface AppSettings {
   provider: SttProviderId;
-  language: 'ko' | 'en' | 'ja';
+  shadowProvider: ConcreteSttProviderId | 'none'; // Optional live A/B test challenger
+  language: LanguageCode;
+  privacyMode: 'cloud' | 'local-only';
   sonioxApiKey: string;
   elevenLabsApiKey: string;
+  deepgramApiKey: string;
   openaiApiKey: string;
-  openaiBaseUrl: string;
-  openaiModel: string;
+  openrouterApiKey: string;
+  llmBaseUrl: string;
+  llmModel: string;
   whisperLiveKitUrl: string;
   captureTabAudio: boolean;
 }

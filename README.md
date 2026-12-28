@@ -11,37 +11,30 @@
 - [`ESSENCE.md`](./ESSENCE.md) — 문제 설정과 v2 본질
 - [`LESSONS.md`](./LESSONS.md) — 글로벌 시장 실패 사례, `whisper base` vs `large-v3-turbo` 실측 감사, 2026 한국어 SOTA 벤치마크, Claude Sonnet 5.5와의 UX 토론 기록
 - [`DESIGN_SYSTEM.md`](./DESIGN_SYSTEM.md) — Claude Sonnet 5.5가 설계한 v2.0 디자인 시스템(따뜻한 종이 톤, 3영역 편집 레이아웃, Stillness Law, Off-screen Revision, Gap Detector, Amber Budget)
+## 2026 다국어 SOTA STT 라우터 & A/B 테스트
 
-## 2026 한국어 SOTA STT 플러그인
+단일 벤더에 종속되지 않고 언어·코드스위칭·보안 정책에 따라 상용 SOTA API를 자동 라우팅합니다(`src/services/sttRouter.ts`).
 
-| 엔진 | 역할 | 실측 지표 |
-|---|---|---|
-| **Soniox `stt-rt-v6`** | 실시간 스트리밍 API #1 | 한국어 CER **4.2%**, 확정 지연 **27ms**, 실시간 화자분리 |
-| **ElevenLabs `Scribe v2 Realtime`** | 실시간 스트리밍 API #2 | 한국어 CER **4.5%** |
-| **OpenAI `gpt-4o-transcribe`** | 고정밀 BYOK API | 한국어 CER **4.9%** + 동적 용어 프롬프트 |
-| **로컬 SOTA (`WhisperLiveKit` / `Nemotron-3-Diarization` + `Cohere Transcribe 2` / `Qwen3-ASR`)** | 사내 기밀 · 망분리 | 로컬 WebSocket (`ws://127.0.0.1:8000/asr`) |
-| **Web Speech / Demo (`large-v3-turbo`)** | 무료 즉시 체험 | API 키 없이 바로 시작 |
+| 조건 | 우선 라우팅 순서 |
+|---|---|
+| **다국어 자동 · 한/일/중 (`auto`, `ko`, `ja`, `zh`)** | **Soniox `stt-rt-v6`** (한국어 4.2% CER · 실시간 화자분리) → ElevenLabs `Scribe v2` → OpenAI `gpt-4o-transcribe` → Deepgram `Nova-3` → Web Speech |
+| **영어 · 유럽어 (`en`, `es`, `de`, `fr`)** | **Deepgram `Nova-3`** (최저 확정 지연 + 화자분리) → Soniox `stt-rt-v6` → OpenAI `gpt-4o-transcribe` → ElevenLabs `Scribe v2` → Web Speech |
+| **로컬 보안 모드 (`local-only`)** | 사내 로컬 WebSocket (`WhisperLiveKit` / `Nemotron-3-Diarization` + `Qwen3-ASR` / `Cohere Transcribe 2`) |
+| **실시간 A/B Shadow 비교** | 동일한 라이브 오디오 스트림에 두 상용 엔진을 병렬 연결해 신뢰도·지연·샘플을 실시간 비교 |
 
-## Zero-HITL + 1초 조향 UX
+## 최소 인지 자원 HITL 조향 UX
 
 - **`준비` (선택, 20초 프리플라이트):** 초대장·`민수 지영 / 안건` 한 줄 붙여넣고 `Enter` (비워두면 즉시 스킵).
-- **회의 중 (Listening Mode):**
-  - **아무것도 안 눌러도** 중앙 스파인에 시간순 회의록, 우측 여백(Margin Ledger)에 `결정`/`할 일` 자동 정리.
+- **실시간 LLM 컴패니언 + Focus Question (`src/engine/minutesRefiner.ts`):**
+  - 음향 점수가 높아도 문맥상 말이 안 되는 ASR 오인식·의미 반전을 LLM이 블라인드로 탐지해 여백에 **`1 후보A` `2 원문`** 으로 자동 제시 → **글 전체를 읽지 않고 숫자 `1` 한 타**로 교정(과거+미래 용어집 자동 반영).
+  - 정제된 문장은 화면에서 움직이지 않고 우측 2×16px 세이지 틱(Off-screen Revision)으로만 제안.
+- **회의 중 1초 조향:**
   - **`Space`**: 반응 지연을 보정한 **T−8초 역산 `⚑` 플래그**.
-  - **`1`–`9`**: 상단 화자 레일과 연동된 **클러스터 단위 화자 지정**.
-  - **`Enter`**: 하단 1줄 결정론적 Composer 열기 — 일반 글자(`●` 0ms 확정 사실), `@화자`, `/안건`, `/결정`, `/용어 a=b`, `!사실 고정`, `- @담당 할 일`, `-- 제외`(프리뷰 후 적용).
-  - **`자막`**: 호버 시 자동 정지 + 1클릭 과거·미래 용어 일괄 치환.
-  - **`⌘Z`**: 최근 인간 조작 즉시 되돌리기.
-- **종료 직후 (`확인`):** 플래그·누락·결정·고유명사·미확인 화자 중 영향도 상위 **최대 7개**만 `▶ 3초` 원음으로 확인.
-- **완성된 회의록:** `○`(AI 초안) · `◐`(검증 완료) · `●`(인간 확정, LLM 수정 불가) 출처 잉크, **안건별 / 시간순** 2차 뷰 전환, 모든 줄 클릭 원음 재생, 검증률(%) 포함 Markdown 복사/내보내기.
-
-## 실행 및 검증
-
-```bash
-bun install
-bun run dev
-```
-
+  - **`1`–`9`**: Focus Question 열림 시 1타 교정, 평소에는 현재 live tail 화자 전환(과거 확정 블록 보호).
+  - **본문 1클릭 수정:** 메인 회의록의 어떤 단어나 화자 이름도 클릭 1번으로 즉시 교정(`⌘Z` 되돌리기).
+  - **`Enter`**: 1줄 결정론적 Composer(`@화자`, `/안건`, `/결정`, `/용어 a=b`, `!사실 고정`, `- @담당 할 일`, `-- 제외`).
+- **블라인드 오디오 파일 스트리밍 테스트:** 미리 전사한 가짜 데모 JSON을 쓰지 않고, 설정의 **`오디오 파일 테스트`** 로 임의의 실제 오디오를 Web Audio `MediaStream`에 실어 상용 STT 라우터로 실시간 검증 가능.
+- **종료 직후 (`확인` → `회의록`):** 영향도 상위 최대 7개만 `▶ 3초` 원음 확인 → `○ / ◐ / ●` 출처 잉크 · 검증률(%) · **안건별 / 시간순** 전환 및 Markdown 복사/내보내기.
 ```bash
 bun run test
 bun run build

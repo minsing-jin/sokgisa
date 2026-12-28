@@ -1,4 +1,6 @@
 import { buildFinalMinutesDocument } from '../engine/livingMinutes';
+import { resolveLlmEndpoint } from '../engine/minutesRefiner';
+import type { ServerProxyCapabilities } from './sttRouter';
 import type {
   AppSettings,
   GlossaryEntry,
@@ -11,10 +13,9 @@ import type {
 import { formatTime } from '../types/meeting';
 
 /**
- * Optional BYOK LLM refinement for the Living Minutes Companion.
+ * Optional LLM polish for final minutes (OpenRouter / OpenAI / server proxy).
  * CRITICAL INVARIANT: Human-locked (`●`) and verified (`◐`) blocks are strictly
- * immutable — the LLM may ONLY polish `○` (ai) prose and never paraphrase away
- * or flip the polarity of a locked fact.
+ * immutable — the LLM may ONLY polish `○` (ai) prose in the same language.
  */
 export async function finalizeMinutesWithOptionalLlm(params: {
   title: string;
@@ -25,16 +26,15 @@ export async function finalizeMinutesWithOptionalLlm(params: {
   glossary: GlossaryEntry[];
   speakers: SpeakerCluster[];
   settings: AppSettings;
+  proxy: ServerProxyCapabilities;
 }): Promise<{ doc: MinutesDocument; enhancedByLlm: boolean }> {
   const baseDoc = buildFinalMinutesDocument(params);
-  const apiKey = params.settings.openaiApiKey.trim();
-  if (!apiKey || baseDoc.blocks.length === 0) {
+  const { endpoint, headers, model } = resolveLlmEndpoint(params.settings, params.proxy);
+  if (!endpoint || baseDoc.blocks.length === 0) {
     return { doc: baseDoc, enhancedByLlm: false };
   }
 
-  const baseUrl = (params.settings.openaiBaseUrl.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
   const speakerMap = new Map(params.speakers.map((s) => [s.id, s.name]));
-
   const lockedFacts = baseDoc.blocks
     .filter((b) => b.provenance !== 'ai')
     .map((b) => `[${formatTime(b.timestampSec)}] ${b.text}`)
@@ -45,7 +45,7 @@ export async function finalizeMinutesWithOptionalLlm(params: {
     .map((b) => ({
       id: b.id,
       time: formatTime(b.timestampSec),
-      speaker: speakerMap.get(b.speakerId) || '화자',
+      speaker: speakerMap.get(b.speakerId) || 'Speaker',
       text: b.text,
     }));
 
@@ -54,25 +54,22 @@ export async function finalizeMinutesWithOptionalLlm(params: {
   }
 
   try {
-    const res = await fetch(`${baseUrl}/chat/completions`, {
+    const res = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers,
       body: JSON.stringify({
-        model: params.settings.openaiModel.trim() || 'gpt-4o-mini',
+        model,
         temperature: 0.1,
         response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
             content:
-              '당신은 속기사 컴패니언입니다. LOCKED_FACTS의 사실·숫자·보류/확정 뉘앙스를 절대 침해하지 마세요. 전달된 AI_BLOCKS만 간결한 회의록 문체로 다듬어 JSON {"polished":{"<id>":"다듬은 문장"}} 형식으로 답하세요.',
+              'You are a multilingual stenographer companion. NEVER alter, contradict, or soften LOCKED_FACTS. Polish ONLY the provided AI_BLOCKS into concise minutes prose in their original language. Return JSON {"polished":{"<id>":"polished text"}}.',
           },
           {
             role: 'user',
-            content: `LOCKED_FACTS (변경 금지):\n${lockedFacts || '(없음)'}\n\nGLOSSARY:\n${params.glossary.map((g) => `${g.wrong}->${g.right}`).join(', ') || '(없음)'}\n\nAI_BLOCKS:\n${JSON.stringify(aiBlocks)}`,
+            content: `LOCKED_FACTS:\n${lockedFacts || '(none)'}\n\nGLOSSARY:\n${params.glossary.map((g) => `${g.wrong}->${g.right}`).join(', ') || '(none)'}\n\nAI_BLOCKS:\n${JSON.stringify(aiBlocks)}`,
           },
         ],
       }),
@@ -89,7 +86,7 @@ export async function finalizeMinutesWithOptionalLlm(params: {
     const polished = parsed.polished ?? {};
 
     const mergedBlocks = baseDoc.blocks.map((b) => {
-      if (b.provenance !== 'ai') return b; // SACRED HUMAN / VERIFIED INK
+      if (b.provenance !== 'ai') return b;
       const next = polished[b.id]?.trim();
       return next ? { ...b, text: next, revisedOnce: true } : b;
     });

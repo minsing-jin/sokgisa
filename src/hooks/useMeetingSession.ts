@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { parseComposerInput, type ParsedCommand } from '../engine/composerParser';
 import {
   addOrUpdateGlossaryRule,
@@ -12,7 +12,10 @@ import {
   reassignSpeakerCluster,
   scoreBlockImpact,
 } from '../engine/livingMinutes';
-import { refineBlockWithLlm } from '../engine/minutesRefiner';
+import {
+  analyzeBlockWithLlmCompanion,
+  buildFocusQuestionFromAnomaly,
+} from '../engine/minutesRefiner';
 import { buildRankedWrapUpQueue } from '../engine/verifyGate';
 import { LocalAudioSession } from '../services/audioRecorder';
 import { finalizeMinutesWithOptionalLlm } from '../services/llmMinutes';
@@ -22,13 +25,16 @@ import {
   saveGlossary,
   saveSettings,
 } from '../services/storage';
+import { createConcreteSttAdapter, type SttAdapter } from '../services/sttAdapters';
 import {
-  createSttAdapter,
-  type DemoSegment,
-  type SttAdapter,
-} from '../services/sttAdapters';
+  resolveSttRoute,
+  type ServerProxyCapabilities,
+} from '../services/sttRouter';
 import type {
+  AbProviderStats,
   AppSettings,
+  ConcreteSttProviderId,
+  FocusQuestion,
   GlossaryEntry,
   LedgerItem,
   MeetingPhase,
@@ -39,12 +45,6 @@ import type {
   TranscriptUtterance,
   VerifyCard,
 } from '../types/meeting';
-
-declare global {
-  interface Window {
-    __sokgisaSeek?: (sec: number) => void;
-  }
-}
 
 const DEFAULT_SPEAKERS: SpeakerCluster[] = [
   { id: 'sp-1', key: 1, name: '화자 1', isNamed: false },
@@ -64,13 +64,16 @@ export function useMeetingSession() {
   const [phase, setPhase] = useState<MeetingPhase>('live');
   const [title, setTitle] = useState('회의록');
   const [settings, setSettingsState] = useState<AppSettings>(() => loadSettings());
+  const [proxyCaps, setProxyCaps] = useState<ServerProxyCapabilities>({
+    hasOpenAi: false,
+    hasOpenRouter: false,
+  });
 
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [preflightOpen, setPreflightOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -85,6 +88,12 @@ export function useMeetingSession() {
   const [blocks, setBlocks] = useState<MinutesBlock[]>([]);
   const [ledger, setLedger] = useState<LedgerItem[]>([]);
   const [glossary, setGlossary] = useState<GlossaryEntry[]>(() => loadSavedGlossary());
+
+  // DESIGN_SYSTEM.md §6.5 Single Focus Question (25s TTL, owns digit keys 1..2 while open)
+  const [focusQuestion, setFocusQuestion] = useState<FocusQuestion | null>(null);
+
+  // Live A/B test comparison metrics (primary vs optional shadow STT provider)
+  const [abStats, setAbStats] = useState<Record<string, AbProviderStats>>({});
 
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
@@ -101,7 +110,9 @@ export function useMeetingSession() {
 
   const audioRef = useRef<LocalAudioSession | null>(null);
   const sttRef = useRef<SttAdapter | null>(null);
+  const shadowSttRef = useRef<SttAdapter | null>(null);
   const timerRef = useRef<number | null>(null);
+  const fqTimerRef = useRef<number | null>(null);
   const undoTimerRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const demoPlayTimerRef = useRef<number | null>(null);
@@ -113,6 +124,7 @@ export function useMeetingSession() {
   const blocksRef = useRef(blocks);
   const ledgerRef = useRef(ledger);
   const speakersRef = useRef(speakers);
+  const proxyRef = useRef(proxyCaps);
 
   useEffect(() => { elapsedRef.current = elapsedSec; }, [elapsedSec]);
   useEffect(() => { glossaryRef.current = glossary; }, [glossary]);
@@ -121,17 +133,40 @@ export function useMeetingSession() {
   useEffect(() => { blocksRef.current = blocks; }, [blocks]);
   useEffect(() => { ledgerRef.current = ledger; }, [ledger]);
   useEffect(() => { speakersRef.current = speakers; }, [speakers]);
+  useEffect(() => { proxyRef.current = proxyCaps; }, [proxyCaps]);
+
+  // Discover local dev server proxy capabilities (OpenAI / OpenRouter) without exposing secrets
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: Partial<ServerProxyCapabilities> | null) => {
+        if (data) {
+          setProxyCaps({
+            hasOpenAi: Boolean(data.hasOpenAi),
+            hasOpenRouter: Boolean(data.hasOpenRouter),
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     return () => {
       sttRef.current?.stop();
+      shadowSttRef.current?.stop();
       audioRef.current?.dispose();
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      if (fqTimerRef.current !== null) window.clearTimeout(fqTimerRef.current);
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
       if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
       if (demoPlayTimerRef.current !== null) window.clearTimeout(demoPlayTimerRef.current);
     };
   }, []);
+
+  const routeDecision = useMemo(
+    () => resolveSttRoute(settings, proxyCaps),
+    [settings, proxyCaps],
+  );
 
   const flashHighlight = useCallback((blockId: string) => {
     setHighlightedBlockId(blockId);
@@ -147,7 +182,7 @@ export function useMeetingSession() {
       speakers: speakersRef.current,
     });
     if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
-    undoTimerRef.current = window.setTimeout(() => setUndoToast(null), 5000);
+    undoTimerRef.current = window.setTimeout(() => setUndoToast(null), 6000);
   }, []);
 
   const undoLastEdit = useCallback(() => {
@@ -166,10 +201,45 @@ export function useMeetingSession() {
     });
   }, []);
 
-  /**
-   * 20-second optional Pre-flight seeding: 1-paste attendees, agendas, and glossary.
-   * Zero-HITL autonomy improves dramatically when roster + terms are seeded once.
-   */
+  const recordAbSample = useCallback(
+    (providerId: ConcreteSttProviderId, confidence: number, latencyMs: number | undefined, text: string) => {
+      setAbStats((prev) => {
+        const cur = prev[providerId];
+        const count = (cur?.utterances ?? 0) + 1;
+        const avgConfidence = ((cur?.avgConfidence ?? 0) * (count - 1) + confidence) / count;
+        const avgLatencyMs =
+          latencyMs !== undefined
+            ? ((cur?.avgLatencyMs ?? 0) * (count - 1) + latencyMs) / count
+            : (cur?.avgLatencyMs ?? 0);
+        return {
+          ...prev,
+          [providerId]: {
+            providerId,
+            utterances: count,
+            avgConfidence: Math.round(avgConfidence * 100) / 100,
+            avgLatencyMs: Math.round(avgLatencyMs),
+            lastSample: text.slice(0, 64),
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const openFocusQuestion = useCallback((q: FocusQuestion) => {
+    setFocusQuestion(q);
+    if (fqTimerRef.current !== null) window.clearTimeout(fqTimerRef.current);
+    // 25s Focus TTL per DESIGN_SYSTEM.md §6.5
+    fqTimerRef.current = window.setTimeout(() => {
+      setFocusQuestion((curr) => (curr?.id === q.id ? null : curr));
+    }, 25_000);
+  }, []);
+
+  const dismissFocusQuestion = useCallback(() => {
+    if (fqTimerRef.current !== null) window.clearTimeout(fqTimerRef.current);
+    setFocusQuestion(null);
+  }, []);
+
   const applyPreFlight = useCallback((cfg: PreFlightConfig) => {
     if (cfg.title.trim()) setTitle(cfg.title.trim());
 
@@ -205,7 +275,7 @@ export function useMeetingSession() {
       .filter(Boolean);
     if (terms.length > 0) {
       const seeded: GlossaryEntry[] = terms.map((pair, idx) => {
-        const parts = pair.split(/->|→|:/).map((p) => p.trim());
+        const parts = pair.split(/=|->|→|:/).map((p) => p.trim());
         const wrong = parts.length >= 2 ? parts[0] : pair;
         const right = parts.length >= 2 ? parts[1] : pair;
         return {
@@ -222,8 +292,6 @@ export function useMeetingSession() {
         return merged;
       });
     }
-
-    setPreflightOpen(false);
   }, []);
 
   const switchAgenda = useCallback((agendaTitle: string) => {
@@ -232,9 +300,178 @@ export function useMeetingSession() {
     setCurrentAgenda(clean);
     setAgendas((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
     setSeenAgendas((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
-    // Settle current forming block so the new agenda begins cleanly
     setBlocks((prev) => prev.map((b) => (b.status === 'forming' ? { ...b, status: 'settled' } : b)));
   }, []);
+
+  const runLiveCompanionOnBlock = useCallback(
+    (settledBlock: MinutesBlock, snapshotBlocks: MinutesBlock[]) => {
+      const lockedFacts = snapshotBlocks
+        .filter((b) => b.provenance === 'human')
+        .map((b) => b.text);
+      void analyzeBlockWithLlmCompanion({
+        block: settledBlock,
+        recentBlocks: snapshotBlocks.slice(-4),
+        agendaTitle: settledBlock.agendaTitle,
+        glossary: glossaryRef.current,
+        lockedFacts,
+        speakers: speakersRef.current,
+        settings,
+        proxy: proxyRef.current,
+      }).then((analysis) => {
+        if (!analysis) return;
+
+        // 1. Attach refined text as off-screen revision proposal (Stillness Law §6.4)
+        if (analysis.refinedText && analysis.refinedText !== settledBlock.text) {
+          setBlocks((curr) =>
+            curr.map((b) =>
+              b.id === settledBlock.id && b.provenance === 'ai'
+                ? { ...b, pendingRevision: analysis.refinedText! }
+                : b,
+            ),
+          );
+        }
+
+        // 2. Semantic ledger classification from real LLM
+        if (analysis.ledgerKind !== 'none') {
+          const summary = analysis.ledgerSummary || analysis.refinedText || settledBlock.text;
+          setLedger((prevL) => {
+            if (prevL.some((l) => l.blockId === settledBlock.id)) return prevL;
+            return [
+              ...prevL,
+              {
+                id: `ldg-llm-${settledBlock.id}`,
+                kind: analysis.ledgerKind as 'decision' | 'action',
+                text: summary,
+                timestampSec: settledBlock.timestampSec,
+                blockId: settledBlock.id,
+                speakerId: settledBlock.speakerId,
+                provenance: 'ai',
+                confirmed: false,
+              },
+            ];
+          });
+        }
+
+        // 3. Semantic ASR anomaly -> open Single Focus Question (1-keystroke digit fix!)
+        if (analysis.anomaly) {
+          openFocusQuestion(buildFocusQuestionFromAnomaly(settledBlock, analysis.anomaly));
+        }
+      });
+    },
+    [settings, openFocusQuestion],
+  );
+
+  const wireAndStartAdapters = useCallback(
+    async (stream: MediaStream, startOffsetSec = 0) => {
+      const route = resolveSttRoute(settings, proxyRef.current);
+      setIsRecording(true);
+      setElapsedSec(Math.floor(startOffsetSec));
+      elapsedRef.current = startOffsetSec;
+      setAbStats({});
+
+      if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      timerRef.current = window.setInterval(() => {
+        const liveSec = audioRef.current?.hasAudio()
+          ? audioRef.current.getElapsedSec()
+          : elapsedRef.current + 0.25;
+        elapsedRef.current = liveSec;
+        setElapsedSec(Math.floor(liveSec));
+      }, 250);
+
+      const primaryAdapter = createConcreteSttAdapter(
+        route.primary,
+        settings,
+        stream,
+        () => elapsedRef.current,
+        proxyRef.current,
+      );
+      sttRef.current = primaryAdapter;
+      primaryAdapter.updateContextTerms(glossaryRef.current.map((g) => g.right));
+
+      await primaryAdapter.start({
+        onStatus: (msg) => setStatusMessage(`${route.reason} · ${msg}`),
+        onError: (err) => setErrorMessage(err),
+        onEvent: (ev) => {
+          const applied = applyGlossaryToText(ev.text, glossaryRef.current);
+          if (!ev.isFinal) {
+            setInterimText(applied.text);
+            return;
+          }
+          setInterimText('');
+          recordAbSample(ev.providerId, ev.confidence, ev.latencyMs, applied.text);
+
+          const speakerList = speakersRef.current;
+          const resolvedSpeakerId =
+            ev.speakerKey && ev.speakerKey >= 1 && ev.speakerKey <= speakerList.length
+              ? speakerList[ev.speakerKey - 1].id
+              : activeSpeakerRef.current;
+
+          if (resolvedSpeakerId !== activeSpeakerRef.current) {
+            setActiveSpeakerId(resolvedSpeakerId);
+          }
+
+          const nextUtt: TranscriptUtterance = {
+            id: `utt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            timestampSec: ev.timestampSec,
+            endSec: ev.timestampSec + 4,
+            rawText: ev.text,
+            text: applied.text,
+            speakerId: resolvedSpeakerId,
+            confidence: ev.confidence,
+            isFinal: true,
+            providerId: ev.providerId,
+            latencyMs: ev.latencyMs,
+            flaggedSpans: detectFlaggedSpans(applied.text, ev.confidence, glossaryRef.current),
+          };
+
+          setUtterances((prev) => [...prev, nextUtt]);
+
+          setBlocks((prevBlocks) => {
+            const { blocks: nextBlocks, newLedgerItems, settledBlocks } = ingestUtteranceIntoBlocks({
+              blocks: prevBlocks,
+              utterance: nextUtt,
+              currentAgenda: agendaRef.current,
+              glossary: glossaryRef.current,
+              durationSec: Math.max(120, elapsedRef.current),
+            });
+            if (newLedgerItems.length > 0) {
+              setLedger((prevL) => {
+                const existingIds = new Set(prevL.map((l) => l.id));
+                const fresh = newLedgerItems.filter((item) => !existingIds.has(item.id));
+                return fresh.length > 0 ? [...prevL, ...fresh] : prevL;
+              });
+            }
+            for (const sb of settledBlocks) {
+              runLiveCompanionOnBlock(sb, nextBlocks);
+            }
+            return nextBlocks;
+          });
+        },
+      });
+
+      // Optional A/B test shadow challenger running on the EXACT same live MediaStream!
+      if (route.shadow) {
+        const shadowAdapter = createConcreteSttAdapter(
+          route.shadow,
+          settings,
+          stream,
+          () => elapsedRef.current,
+          proxyRef.current,
+        );
+        shadowSttRef.current = shadowAdapter;
+        shadowAdapter.updateContextTerms(glossaryRef.current.map((g) => g.right));
+        void shadowAdapter.start({
+          onStatus: () => {},
+          onError: () => {},
+          onEvent: (ev) => {
+            if (!ev.isFinal) return;
+            recordAbSample(ev.providerId, ev.confidence, ev.latencyMs, ev.text);
+          },
+        });
+      }
+    },
+    [settings, recordAbSample, runLiveCompanionOnBlock],
+  );
 
   const startMeeting = useCallback(async () => {
     setErrorMessage(null);
@@ -243,157 +480,49 @@ export function useMeetingSession() {
     setVerifyCards([]);
     setInterimText('');
     setPendingDestructive(null);
+    setFocusQuestion(null);
 
-    if (!audioRef.current) {
-      audioRef.current = new LocalAudioSession();
+    if (!audioRef.current) audioRef.current = new LocalAudioSession();
+
+    try {
+      const captured = await audioRef.current.start({
+        captureTabAudio: settings.captureTabAudio,
+      });
+      await wireAndStartAdapters(captured.stream, 0);
+    } catch {
+      setErrorMessage('마이크 권한을 허용하거나, 설정/준비 화면에서 실제 오디오 파일을 스트리밍해 테스트할 수 있습니다.');
     }
-
-    let stream: MediaStream | null = null;
-    let demoSegments: DemoSegment[] | undefined;
-    let startOffsetSec = 0;
-
-    if (settings.provider === 'demo') {
-      try {
-        const res = await fetch('/demo/yt-x0VTr4UfcvU-3m.json');
-        if (res.ok) {
-          const data = (await res.json()) as {
-            title?: string;
-            audioUrl?: string;
-            segments?: DemoSegment[];
-          };
-          if (Array.isArray(data.segments) && data.segments.length > 0) {
-            demoSegments = data.segments;
-            if (data.title) setTitle(data.title);
-            const params = new URLSearchParams(window.location.search);
-            const qStart = Number(params.get('start') ?? '0');
-            if (Number.isFinite(qStart) && qStart > 0) startOffsetSec = qStart;
-            if (data.audioUrl) {
-              await audioRef.current.startExternalAudio(data.audioUrl, startOffsetSec);
-            }
-          }
-        }
-      } catch {
-        // Fallback to built-in SOTA demo segments
-      }
-    } else {
-      try {
-        const captured = await audioRef.current.start({
-          captureTabAudio: settings.captureTabAudio,
-        });
-        stream = captured.stream;
-      } catch {
-        setErrorMessage('마이크 권한을 허용해 주세요. 설정에서 데모 모드로 바로 체험할 수 있습니다.');
-        return;
-      }
-    }
-
-    setIsRecording(true);
-    setElapsedSec(Math.floor(startOffsetSec));
-    elapsedRef.current = startOffsetSec;
-
-    if (timerRef.current !== null) window.clearInterval(timerRef.current);
-    timerRef.current = window.setInterval(() => {
-      const liveSec = audioRef.current?.hasAudio()
-        ? audioRef.current.getElapsedSec()
-        : elapsedRef.current + 0.25;
-      elapsedRef.current = liveSec;
-      setElapsedSec(Math.floor(liveSec));
-    }, 250);
-
-    window.__sokgisaSeek = (sec: number) => {
-      audioRef.current?.seekExternalAudio(sec);
-      elapsedRef.current = sec;
-      setElapsedSec(Math.floor(sec));
-    };
-
-    const adapter = createSttAdapter(settings, stream, () => elapsedRef.current, demoSegments);
-    sttRef.current = adapter;
-    adapter.updateContextTerms(glossaryRef.current.map((g) => g.right));
-
-    await adapter.start({
-      onStatus: (msg) => setStatusMessage(msg),
-      onError: (err) => setErrorMessage(err),
-      onEvent: (ev) => {
-        const applied = applyGlossaryToText(ev.text, glossaryRef.current);
-        if (!ev.isFinal) {
-          setInterimText(applied.text);
-          return;
-        }
-        setInterimText('');
-
-        const speakerList = speakersRef.current;
-        const resolvedSpeakerId =
-          ev.speakerKey && ev.speakerKey >= 1 && ev.speakerKey <= speakerList.length
-            ? speakerList[ev.speakerKey - 1].id
-            : activeSpeakerRef.current;
-
-        if (resolvedSpeakerId !== activeSpeakerRef.current) {
-          setActiveSpeakerId(resolvedSpeakerId);
-        }
-
-        const nextUtt: TranscriptUtterance = {
-          id: `utt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          timestampSec: ev.timestampSec,
-          endSec: ev.timestampSec + 4,
-          rawText: ev.text,
-          text: applied.text,
-          speakerId: resolvedSpeakerId,
-          confidence: ev.confidence,
-          isFinal: true,
-          flaggedSpans: detectFlaggedSpans(applied.text, ev.confidence, glossaryRef.current),
-        };
-
-        setUtterances((prev) => [...prev, nextUtt]);
-
-        setBlocks((prevBlocks) => {
-          const { blocks: nextBlocks, newLedgerItems, settledBlocks } = ingestUtteranceIntoBlocks({
-            blocks: prevBlocks,
-            utterance: nextUtt,
-            currentAgenda: agendaRef.current,
-            glossary: glossaryRef.current,
-            durationSec: Math.max(120, elapsedRef.current),
-          });
-          if (newLedgerItems.length > 0) {
-            setLedger((prevL) => {
-              const existingIds = new Set(prevL.map((l) => l.id));
-              const fresh = newLedgerItems.filter((item) => !existingIds.has(item.id));
-              return fresh.length > 0 ? [...prevL, ...fresh] : prevL;
-            });
-          }
-          if (settings.openaiApiKey.trim() && settledBlocks.length > 0) {
-            const lockedFacts = nextBlocks
-              .filter((b) => b.provenance === 'human')
-              .map((b) => b.text);
-            for (const sb of settledBlocks) {
-              void refineBlockWithLlm({
-                block: sb,
-                agendaTitle: sb.agendaTitle,
-                glossary: glossaryRef.current,
-                lockedFacts,
-                speakers: speakersRef.current,
-                settings,
-              }).then((proposal) => {
-                if (!proposal) return;
-                setBlocks((curr) =>
-                  curr.map((b) =>
-                    b.id === sb.id && b.provenance === 'ai'
-                      ? { ...b, pendingRevision: proposal }
-                      : b,
-                  ),
-                );
-              });
-            }
-          }
-          return nextBlocks;
-        });
-      },
-    });
-  }, [settings]);
+  }, [settings.captureTabAudio, wireAndStartAdapters]);
 
   /**
-   * Primary 0-word 1-keystroke primitive: `Space` drops a ⚑ flag backdated to T-8s
-   * on the block nearest to that moment (or inserts a gap/flag marker if silent).
+   * Streams any real local audio file (`.m4a`/`.mp3`/`.wav`) live into the
+   * commercial SOTA STT router — ZERO pre-transcribed JSON, 100% blind!
    */
+  const startMeetingFromAudioFile = useCallback(
+    async (source: File | string, startSec = 0) => {
+      setErrorMessage(null);
+      setPhase('live');
+      setMinutesDoc(null);
+      setVerifyCards([]);
+      setInterimText('');
+      setPendingDestructive(null);
+      setFocusQuestion(null);
+
+      if (!audioRef.current) audioRef.current = new LocalAudioSession();
+      if (source instanceof File) {
+        setTitle(source.name.replace(/\.[^.]+$/, ''));
+      }
+
+      try {
+        const { stream } = await audioRef.current.startFromAudioFile(source, startSec);
+        await wireAndStartAdapters(stream, startSec);
+      } catch {
+        setErrorMessage('오디오 파일 스트리밍을 시작하지 못했습니다.');
+      }
+    },
+    [wireAndStartAdapters],
+  );
+
   const flagMoment = useCallback(() => {
     const targetTs = Math.max(0, Math.floor(elapsedRef.current - 8));
     setBlocks((prev) => {
@@ -413,7 +542,6 @@ export function useMeetingSession() {
         flashHighlight(next[bestIdx].id);
         return next;
       }
-      // Silent / missed distant audio -> create explicit ⚑ gap block
       const gapBlock: MinutesBlock = {
         id: `blk-flag-${Date.now()}`,
         timestampSec: targetTs,
@@ -437,12 +565,70 @@ export function useMeetingSession() {
     });
   }, [flashHighlight]);
 
+  const applyGlossaryFix = useCallback(
+    (wrong: string, right: string): number => {
+      const res = addOrUpdateGlossaryRule(glossaryRef.current, utterances, wrong, right);
+      if (res.glossary === glossaryRef.current) return 0;
+      pushUndo(`${wrong} → ${right}`);
+      setGlossary(res.glossary);
+      saveGlossary(res.glossary);
+      setUtterances(res.utterances);
+      setBlocks((prev) => applyGlossaryToBlocks(prev, res.glossary));
+      setLedger((prev) =>
+        prev.map((l) =>
+          l.provenance === 'human'
+            ? l
+            : { ...l, text: applyGlossaryToText(l.text, res.glossary).text },
+        ),
+      );
+      const terms = res.glossary.map((g) => g.right);
+      sttRef.current?.updateContextTerms(terms);
+      shadowSttRef.current?.updateContextTerms(terms);
+      return res.retroactiveCount;
+    },
+    [utterances, pushUndo],
+  );
+
   /**
-   * 1-keystroke (`1..9`) speaker switch for the CURRENT live tail ONLY.
-   * NEVER overwrites an already-settled or human-locked previous block!
+   * Resolves the active Focus Question with a single digit key (`1` or `2`):
+   * - If picking a different word than `targetSpan`, registers it in live glossary
+   *   (retroactive + prospective!) and upgrades block provenance to `◐` verified.
    */
-  const assignSpeakerByKey = useCallback(
+  const resolveFocusQuestion = useCallback(
+    (optionIndex: number) => {
+      if (!focusQuestion) return false;
+      const opt = focusQuestion.options[optionIndex];
+      if (!opt) return false;
+
+      if (focusQuestion.targetSpan && opt.value !== focusQuestion.targetSpan) {
+        applyGlossaryFix(focusQuestion.targetSpan, opt.value);
+      }
+
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === focusQuestion.blockId
+            ? { ...b, provenance: 'verified', showAmberDot: false, revisedOnce: true }
+            : b,
+        ),
+      );
+      flashHighlight(focusQuestion.blockId);
+      dismissFocusQuestion();
+      return true;
+    },
+    [focusQuestion, applyGlossaryFix, flashHighlight, dismissFocusQuestion],
+  );
+
+  /**
+   * Digit `1..9` handler per DESIGN_SYSTEM.md §6.5:
+   * - If a Focus Question is open and option exists -> resolves the Focus Question in 1 key!
+   * - Otherwise -> switches active live tail speaker ONLY (never corrupts settled blocks).
+   */
+  const handleDigitKey = useCallback(
     (keyNum: number) => {
+      if (focusQuestion && keyNum >= 1 && keyNum <= focusQuestion.options.length) {
+        resolveFocusQuestion(keyNum - 1);
+        return;
+      }
       const targetSp = speakersRef.current.find((s) => s.key === keyNum);
       if (!targetSp) return;
       setActiveSpeakerId(targetSp.id);
@@ -461,12 +647,9 @@ export function useMeetingSession() {
         );
       }
     },
-    [],
+    [focusQuestion, resolveFocusQuestion],
   );
 
-  /**
-   * Explicit 1-click inline speaker reassignment on any specific block in LivingSpine.
-   */
   const reassignBlockSpeaker = useCallback(
     (blockId: string, newSpeakerId: string, propagateCluster = false) => {
       const targetSp = speakersRef.current.find((s) => s.id === newSpeakerId);
@@ -503,21 +686,14 @@ export function useMeetingSession() {
           : candidates[0];
         if (match) {
           pushUndo('1개 블록 제외됨');
-          setBlocks((prev) =>
-            prev.map((b) => (b.id === match.id ? { ...b, pruned: true } : b)),
-          );
+          setBlocks((prev) => prev.map((b) => (b.id === match.id ? { ...b, pruned: true } : b)));
           setLedger((prev) => prev.filter((l) => l.blockId !== match.id));
         }
       } else if (cmd.kind === 'flip-polarity') {
-        const targetLedger = [...ledgerRef.current]
-          .reverse()
-          .find((l) => l.kind === 'decision');
+        const targetLedger = [...ledgerRef.current].reverse().find((l) => l.kind === 'decision');
         if (targetLedger) {
           pushUndo(`결정 → ${cmd.targetPolarity}`);
-          const nextText = targetLedger.text.replace(
-            /(확정|보류|취소)/g,
-            cmd.targetPolarity,
-          );
+          const nextText = targetLedger.text.replace(/(확정|보류|취소)/g, cmd.targetPolarity);
           const finalText =
             nextText === targetLedger.text
               ? `${targetLedger.text} (${cmd.targetPolarity})`
@@ -555,8 +731,6 @@ export function useMeetingSession() {
         setComposerOpen(false);
         return;
       }
-
-      // Destructive commands require 1-line preview confirmation
       if (parsed.destructive) {
         setPendingDestructive(parsed);
         return;
@@ -576,6 +750,8 @@ export function useMeetingSession() {
             return copy;
           });
         }
+      } else if (parsed.kind === 'term') {
+        applyGlossaryFix(parsed.heard, parsed.fixed);
       } else if (parsed.kind === 'speaker') {
         let sp = speakersRef.current.find(
           (s) => s.name.toLowerCase() === parsed.speakerName.toLowerCase(),
@@ -620,22 +796,20 @@ export function useMeetingSession() {
             blk,
           ]);
           flashHighlight(blk.id);
-        } else {
-          // Reassign latest turn to this speaker
-          const latest = [...blocksRef.current].reverse().find((b) => !b.pruned);
-          if (latest) {
-            setBlocks((prev) => reassignSpeakerCluster(prev, latest.id, sp!.id, false));
-            flashHighlight(latest.id);
-          }
         }
-      } else if (parsed.kind === 'decision') {
+      } else if (parsed.kind === 'decision' || parsed.kind === 'todo') {
         const ts = Math.max(0, Math.floor(now - parsed.backdateSec));
-        const blkId = `blk-dec-${Date.now()}`;
+        const ownerSp =
+          parsed.kind === 'todo' && parsed.owner
+            ? speakersRef.current.find((s) => s.name === parsed.owner)
+            : undefined;
+        const spId = ownerSp?.id ?? activeSpeakerRef.current;
+        const blkId = `blk-${parsed.kind}-${Date.now()}`;
         const blk: MinutesBlock = {
           id: blkId,
           timestampSec: ts,
           endSec: ts + 4,
-          speakerId: activeSpeakerRef.current,
+          speakerId: spId,
           agendaTitle: agendaRef.current,
           rawText: parsed.text,
           text: parsed.text,
@@ -655,48 +829,7 @@ export function useMeetingSession() {
           ...prev,
           {
             id: `ldg-h-${Date.now()}`,
-            kind: 'decision',
-            text: parsed.text,
-            timestampSec: ts,
-            blockId: blkId,
-            speakerId: activeSpeakerRef.current,
-            provenance: 'human',
-            confirmed: true,
-          },
-        ]);
-        flashHighlight(blkId);
-      } else if (parsed.kind === 'todo') {
-        const ts = Math.max(0, Math.floor(now - parsed.backdateSec));
-        const ownerSp = parsed.owner
-          ? speakersRef.current.find((s) => s.name === parsed.owner)
-          : undefined;
-        const spId = ownerSp?.id ?? activeSpeakerRef.current;
-        const blkId = `blk-todo-${Date.now()}`;
-        const blk: MinutesBlock = {
-          id: blkId,
-          timestampSec: ts,
-          endSec: ts + 4,
-          speakerId: spId,
-          agendaTitle: agendaRef.current,
-          rawText: parsed.text,
-          text: parsed.text,
-          status: 'settled',
-          provenance: 'human',
-          confidence: 1,
-          impactScore: 90,
-          showAmberDot: false,
-          sourceUtteranceIds: [],
-          flaggedSpans: [],
-        };
-        setBlocks((prev) => [
-          ...prev.map((b) => (b.status === 'forming' ? { ...b, status: 'settled' as const } : b)),
-          blk,
-        ]);
-        setLedger((prev) => [
-          ...prev,
-          {
-            id: `ldg-a-${Date.now()}`,
-            kind: 'action',
+            kind: parsed.kind === 'decision' ? 'decision' : 'action',
             text: parsed.text,
             timestampSec: ts,
             blockId: blkId,
@@ -706,16 +839,6 @@ export function useMeetingSession() {
           },
         ]);
         flashHighlight(blkId);
-      } else if (parsed.kind === 'term') {
-        const res = addOrUpdateGlossaryRule(glossaryRef.current, utterances, parsed.heard, parsed.fixed);
-        if (res.glossary !== glossaryRef.current) {
-          pushUndo(`${parsed.heard} → ${parsed.fixed}`);
-          setGlossary(res.glossary);
-          saveGlossary(res.glossary);
-          setUtterances(res.utterances);
-          setBlocks((prev) => applyGlossaryToBlocks(prev, res.glossary));
-          sttRef.current?.updateContextTerms(res.glossary.map((g) => g.right));
-        }
       } else if (parsed.kind === 'fact') {
         const ts = Math.max(0, Math.floor(now - parsed.backdateSec));
         const blkId = `blk-h-${Date.now()}`;
@@ -752,29 +875,7 @@ export function useMeetingSession() {
       setComposerText('');
       setComposerOpen(false);
     },
-    [composerText, seenAgendas, switchAgenda, renameSpeakerCluster, flashHighlight, utterances, pushUndo],
-  );
-
-  const applyGlossaryFix = useCallback(
-    (wrong: string, right: string): number => {
-      const res = addOrUpdateGlossaryRule(glossaryRef.current, utterances, wrong, right);
-      if (res.glossary === glossaryRef.current) return 0;
-      pushUndo(`${wrong} → ${right}`);
-      setGlossary(res.glossary);
-      saveGlossary(res.glossary);
-      setUtterances(res.utterances);
-      setBlocks((prev) => applyGlossaryToBlocks(prev, res.glossary));
-      setLedger((prev) =>
-        prev.map((l) =>
-          l.provenance === 'human'
-            ? l
-            : { ...l, text: applyGlossaryToText(l.text, res.glossary).text },
-        ),
-      );
-      sttRef.current?.updateContextTerms(res.glossary.map((g) => g.right));
-      return res.retroactiveCount;
-    },
-    [utterances, pushUndo],
+    [composerText, seenAgendas, switchAgenda, applyGlossaryFix, renameSpeakerCluster, flashHighlight],
   );
 
   const editBlockInline = useCallback(
@@ -841,19 +942,20 @@ export function useMeetingSession() {
   const stopMeetingToVerify = useCallback(async () => {
     sttRef.current?.stop();
     sttRef.current = null;
+    shadowSttRef.current?.stop();
+    shadowSttRef.current = null;
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
-    if (audioRef.current?.hasAudio()) {
-      await audioRef.current.stop();
-    }
+    if (audioRef.current?.hasAudio()) await audioRef.current.stop();
     setIsRecording(false);
     setInterimText('');
     setDrawerOpen(false);
     setSettingsOpen(false);
     setComposerOpen(false);
     setPendingDestructive(null);
+    dismissFocusQuestion();
 
     const settled = blocksRef.current.map((b) =>
       b.status === 'forming' ? { ...b, status: 'settled' as const } : b,
@@ -875,12 +977,13 @@ export function useMeetingSession() {
         glossary: glossaryRef.current,
         speakers: speakersRef.current,
         settings,
+        proxy: proxyRef.current,
       });
       setMinutesDoc(doc);
       setIsSynthesizing(false);
       setPhase('minutes');
     }
-  }, [title, settings]);
+  }, [title, settings, dismissFocusQuestion]);
 
   const finalizeMinutes = useCallback(async () => {
     setIsSynthesizing(true);
@@ -893,6 +996,7 @@ export function useMeetingSession() {
       glossary: glossaryRef.current,
       speakers: speakersRef.current,
       settings,
+      proxy: proxyRef.current,
     });
     setMinutesDoc(doc);
     setIsSynthesizing(false);
@@ -914,14 +1018,9 @@ export function useMeetingSession() {
     );
   }, []);
 
-  const dismissVerifyCard = useCallback((id: string) => {
-    setVerifyCards((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, status: 'skipped' } : c)),
-    );
-  }, []);
-
   const resetMeeting = useCallback(() => {
     sttRef.current?.stop();
+    shadowSttRef.current?.stop();
     audioRef.current?.dispose();
     if (timerRef.current !== null) window.clearInterval(timerRef.current);
     setIsRecording(false);
@@ -930,14 +1029,16 @@ export function useMeetingSession() {
     setInterimText('');
     setBlocks([]);
     setLedger([]);
+    setAbStats({});
     setVerifyCards([]);
     setMinutesDoc(null);
     setErrorMessage(null);
     setComposerText('');
     setComposerOpen(false);
     setPendingDestructive(null);
+    dismissFocusQuestion();
     setPhase('live');
-  }, []);
+  }, [dismissFocusQuestion]);
 
   return {
     phase,
@@ -946,12 +1047,13 @@ export function useMeetingSession() {
     setTitle,
     settings,
     updateSettings,
+    proxyCaps,
+    routeDecision,
+    abStats,
     isRecording,
     elapsedSec,
     statusMessage,
     errorMessage,
-    preflightOpen,
-    setPreflightOpen,
     settingsOpen,
     setSettingsOpen,
     drawerOpen,
@@ -967,6 +1069,9 @@ export function useMeetingSession() {
     blocks,
     ledger,
     glossary,
+    focusQuestion,
+    resolveFocusQuestion,
+    dismissFocusQuestion,
     composerOpen,
     setComposerOpen,
     composerText,
@@ -982,10 +1087,11 @@ export function useMeetingSession() {
     playingAtSec,
     applyPreFlight,
     startMeeting,
+    startMeetingFromAudioFile,
     stopMeetingToVerify,
     finalizeMinutes,
     flagMoment,
-    assignSpeakerByKey,
+    handleDigitKey,
     reassignBlockSpeaker,
     renameSpeakerCluster,
     submitComposer,
@@ -995,7 +1101,6 @@ export function useMeetingSession() {
     acceptPendingRevision,
     playSnippetAt,
     confirmVerifyCard,
-    dismissVerifyCard,
     resetMeeting,
   };
 }

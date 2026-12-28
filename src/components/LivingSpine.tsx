@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { parseComposerInput, type ParsedCommand } from '../engine/composerParser';
 import type {
+  FocusQuestion,
   LedgerItem,
   MinutesBlock,
   SpeakerCluster,
@@ -20,6 +21,7 @@ interface LivingSpineProps {
   composerText: string;
   pendingDestructive: Extract<ParsedCommand, { destructive: true }> | null;
   highlightedBlockId: string | null;
+  focusQuestion: FocusQuestion | null;
   errorMessage: string | null;
   onComposerChange: (v: string) => void;
   onComposerSubmit: () => void;
@@ -31,6 +33,7 @@ interface LivingSpineProps {
   onEditBlock: (blockId: string, text: string) => void;
   onApplyGlossary: (wrong: string, right: string) => number;
   onReassignSpeaker: (blockId: string, speakerId: string, propagate?: boolean) => void;
+  onResolveQuestion: (optionIndex: number) => void;
   onInlinePopoverChange: (open: boolean) => void;
 }
 
@@ -60,6 +63,7 @@ export function LivingSpine({
   composerText,
   pendingDestructive,
   highlightedBlockId,
+  focusQuestion,
   errorMessage,
   onComposerChange,
   onComposerSubmit,
@@ -71,6 +75,7 @@ export function LivingSpine({
   onEditBlock,
   onApplyGlossary,
   onReassignSpeaker,
+  onResolveQuestion,
   onInlinePopoverChange,
 }: LivingSpineProps) {
   const composerRef = useRef<HTMLInputElement | null>(null);
@@ -344,7 +349,25 @@ export function LivingSpine({
                 </div>
 
                 <div className="ledger">
-                  {(isPeeking || block.flagged || block.gapDetected || block.showAmberDot || ledgerLabel || block.revisedOnce) && (
+                  {focusQuestion && focusQuestion.blockId === block.id ? (
+                    <div className="fq-box" role="group" aria-label="의심 표현 확인">
+                      <span className="fq-gist">
+                        <i className="amber-dot" />
+                        {focusQuestion.gist}
+                      </span>
+                      {focusQuestion.options.map((opt, idx) => (
+                        <button
+                          type="button"
+                          key={opt.value}
+                          className="fq-opt"
+                          onClick={() => onResolveQuestion(idx)}
+                        >
+                          <span className="mono">{idx + 1}</span>
+                          <span>{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (isPeeking || block.flagged || block.gapDetected || block.showAmberDot || ledgerLabel || block.revisedOnce) ? (
                     <div className="ledger-line">
                       {isPeeking ? (
                         <span>→ {block.pendingRevision}</span>
@@ -365,7 +388,7 @@ export function LivingSpine({
                         </>
                       )}
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </div>
             </div>

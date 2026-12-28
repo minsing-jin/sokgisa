@@ -424,8 +424,36 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--ghost); margi
   flex-shrink: 0;
 }
 .rev-mark { color: var(--accent); opacity: 0.7; font-size: 12px; }
-
-/* Quiet Tail & Caret (§6.3) */
+.fq-box {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: var(--fs-meta);
+  animation: settle var(--dur) var(--ease);
+}
+.fq-gist {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.fq-opt {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--ink);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fq-opt .mono { color: var(--accent); font-size: 11px; font-weight: 600; }
+.fq-opt:hover { color: var(--accent); }
 .tail-caret {
   display: inline-block;
   width: 1.5px;
