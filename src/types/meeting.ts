@@ -6,6 +6,7 @@ export type SttProviderId =
   | 'elevenlabs'
   | 'openai'
   | 'deepgram'
+  | 'openrouter'
   | 'whisperlivekit'
   | 'webspeech';
 

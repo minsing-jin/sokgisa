@@ -31,6 +31,7 @@ const PROVIDERS: Array<{ id: SttProviderId; label: string }> = [
   { id: 'soniox', label: 'Soniox v6' },
   { id: 'deepgram', label: 'Nova-3' },
   { id: 'elevenlabs', label: 'Scribe v2' },
+  { id: 'openrouter', label: 'OpenRouter Audio' },
   { id: 'openai', label: 'GPT-4o' },
   { id: 'whisperlivekit', label: '로컬 WS' },
   { id: 'webspeech', label: 'Web Speech' },
@@ -232,12 +233,12 @@ export function EnginePopover({
       </label>
 
       <div className="cfg-foot">
-        <label className="txt" style={{ cursor: 'pointer', marginRight: 'auto' }}>
+        <label className="txt" style={{ cursor: 'pointer', marginRight: 'auto', position: 'relative' }}>
           오디오 파일 테스트
           <input
             type="file"
             accept="audio/*,video/*"
-            hidden
+            style={{ position: 'absolute', inset: 0, opacity: 0, width: '100%', height: '100%', cursor: 'pointer' }}
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) {

@@ -90,6 +90,7 @@ export async function analyzeBlockWithLlmCompanion(params: {
         model,
         temperature: 0.1,
         max_tokens: 320,
+        reasoning: { effort: 'none' },
         response_format: { type: 'json_object' },
         messages: [
           {

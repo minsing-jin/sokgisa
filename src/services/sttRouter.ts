@@ -53,6 +53,8 @@ export function resolveSttRoute(
         return Boolean(settings.deepgramApiKey.trim());
       case 'openai':
         return Boolean(settings.openaiApiKey.trim() || proxy.hasOpenAi);
+      case 'openrouter':
+        return Boolean(settings.openrouterApiKey.trim() || proxy.hasOpenRouter);
       case 'whisperlivekit':
         return Boolean(settings.whisperLiveKitUrl.trim());
       case 'webspeech':
@@ -91,10 +93,9 @@ export function resolveSttRoute(
 
 export function getLanguagePriority(lang: LanguageCode): ConcreteSttProviderId[] {
   if (lang === 'en' || lang === 'es' || lang === 'de' || lang === 'fr') {
-    return ['deepgram', 'soniox', 'openai', 'elevenlabs', 'whisperlivekit', 'webspeech'];
+    return ['deepgram', 'soniox', 'openrouter', 'openai', 'elevenlabs', 'whisperlivekit', 'webspeech'];
   }
-  // `auto`, `ko`, `ja`, `zh` — Soniox v6 & Scribe v2 & GPT-4o lead multilingual/CJK accuracy
-  return ['soniox', 'elevenlabs', 'openai', 'deepgram', 'whisperlivekit', 'webspeech'];
+  return ['soniox', 'elevenlabs', 'openrouter', 'openai', 'deepgram', 'whisperlivekit', 'webspeech'];
 }
 
 export function providerLabel(id: ConcreteSttProviderId): string {
@@ -107,6 +108,8 @@ export function providerLabel(id: ConcreteSttProviderId): string {
       return 'GPT-4o Transcribe';
     case 'deepgram':
       return 'Deepgram Nova-3';
+    case 'openrouter':
+      return 'OpenRouter Audio';
     case 'whisperlivekit':
       return '로컬 SOTA';
     case 'webspeech':

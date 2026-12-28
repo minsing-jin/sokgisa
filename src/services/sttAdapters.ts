@@ -63,6 +63,8 @@ export function createConcreteSttAdapter(
       return new DeepgramNova3Adapter(settings, stream, getElapsedSec);
     case 'openai':
       return new OpenAiTranscribeAdapter(settings, stream, getElapsedSec, proxy);
+    case 'openrouter':
+      return new OpenRouterAudioAdapter(settings, stream, getElapsedSec, proxy);
     case 'whisperlivekit':
       return new WhisperLiveKitAdapter(settings, stream, getElapsedSec);
     case 'webspeech':
@@ -545,6 +547,228 @@ class OpenAiTranscribeAdapter implements SttAdapter {
     if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
     this.recorder = null;
   }
+}
+
+/**
+ * Real-time commercial multilingual STT via OpenRouter multimodal audio
+ * (`google/gemini-flash-latest` with `reasoning: { effort: "none" }`).
+ * Encodes live 16kHz PCM16 chunks into standard WAV and streams them every 7s
+ * with active glossary context — works identically across Chromium, WebKit, Safari.
+ */
+class OpenRouterAudioAdapter implements SttAdapter {
+  readonly id: ConcreteSttProviderId = 'openrouter';
+  private audioCtx: AudioContext | null = null;
+  private processor: ScriptProcessorNode | null = null;
+  private timerId: number | null = null;
+  private pcmChunks: Int16Array[] = [];
+  private chunkStartSec = 0;
+  private contextTerms: string[] = [];
+  private active = false;
+
+  constructor(
+    private readonly settings: AppSettings,
+    private readonly stream: MediaStream | null,
+    private readonly getElapsedSec: () => number,
+    private readonly proxy: ServerProxyCapabilities,
+  ) {}
+
+  async start({
+    onEvent,
+    onError,
+    onStatus,
+  }: {
+    onEvent: (ev: SttEvent) => void;
+    onError: (message: string) => void;
+    onStatus: (status: string) => void;
+  }): Promise<void> {
+    const directKey = this.settings.openrouterApiKey.trim();
+    if (!directKey && !this.proxy.hasOpenRouter) {
+      onError('OpenRouter API 키가 필요합니다.');
+      return;
+    }
+    if (!this.stream) {
+      onError('오디오 스트림이 없습니다.');
+      return;
+    }
+
+    this.active = true;
+    this.pcmChunks = [];
+    this.chunkStartSec = Math.floor(this.getElapsedSec());
+
+    const endpoint = directKey
+      ? 'https://openrouter.ai/api/v1/chat/completions'
+      : '/api/llm/chat';
+
+    const ctx = new AudioContext();
+    this.audioCtx = ctx;
+    if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+    const src = ctx.createMediaStreamSource(this.stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    this.processor = proc;
+
+    const targetRate = 16000;
+    const ratio = ctx.sampleRate / targetRate;
+
+    proc.onaudioprocess = (ev) => {
+      if (!this.active) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const outLen = Math.floor(input.length / ratio);
+      const pcm = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+        let acc = 0;
+        for (let j = start; j < end; j++) acc += input[j];
+        const s = Math.max(-1, Math.min(1, acc / Math.max(1, end - start)));
+        pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      this.pcmChunks.push(pcm);
+    };
+    src.connect(proc);
+    proc.connect(mute);
+    mute.connect(ctx.destination);
+    onStatus('OpenRouter Multimodal Audio 연결됨');
+
+    const flush = async () => {
+      if (!this.active || this.pcmChunks.length === 0) return;
+      const batch = this.pcmChunks;
+      const startSec = this.chunkStartSec;
+      this.pcmChunks = [];
+      this.chunkStartSec = Math.floor(this.getElapsedSec());
+
+      const totalSamples = batch.reduce((n, arr) => n + arr.length, 0);
+      if (totalSamples < 8000) return;
+
+      let sumSq = 0;
+      for (const arr of batch) {
+        for (let i = 0; i < arr.length; i += 8) {
+          const norm = arr[i] / 32768;
+          sumSq += norm * norm;
+        }
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, totalSamples / 8));
+      if (rms < 0.005) return;
+
+      const wavBase64 = encodePcm16ToWavBase64(batch, targetRate);
+      const tReq = performance.now();
+      const langHint =
+        this.settings.language === 'auto'
+          ? 'the exact spoken language(s), preserving code-switching'
+          : this.settings.language;
+      const glossHint =
+        this.contextTerms.length > 0
+          ? ` Domain glossary hints: ${this.contextTerms.join(', ')}.`
+          : '';
+
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(directKey ? { Authorization: `Bearer ${directKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: 'google/gemini-flash-latest',
+            temperature: 0.0,
+            reasoning: { effort: 'none' },
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: `Transcribe this meeting audio verbatim in ${langHint}.${glossHint} If the clip is silent/unintelligible, return an empty string. Output ONLY the transcript text.`,
+                  },
+                  { type: 'input_audio', input_audio: { data: wavBase64, format: 'wav' } },
+                ],
+              },
+            ],
+          }),
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const text = json.choices?.[0]?.message?.content?.trim();
+        if (text && !/^\s*(\[silence\]|\[무음\]|none)\s*$/i.test(text)) {
+          onEvent({
+            text,
+            isFinal: true,
+            confidence: 0.9,
+            timestampSec: startSec,
+            providerId: 'openrouter',
+            latencyMs: Math.round(performance.now() - tReq),
+          });
+        }
+      } catch {
+        // Transient error; next 7s chunk continues
+      }
+    };
+
+    this.timerId = window.setInterval(() => {
+      void flush();
+    }, 7000);
+  }
+
+  updateContextTerms(terms: string[]): void {
+    this.contextTerms = terms;
+  }
+
+  stop(): void {
+    this.active = false;
+    if (this.timerId !== null) {
+      window.clearInterval(this.timerId);
+      this.timerId = null;
+    }
+    this.processor?.disconnect();
+    this.processor = null;
+    if (this.audioCtx) {
+      void this.audioCtx.close();
+      this.audioCtx = null;
+    }
+    this.pcmChunks = [];
+  }
+}
+
+function encodePcm16ToWavBase64(chunks: Int16Array[], sampleRate: number): string {
+  const totalSamples = chunks.reduce((n, arr) => n + arr.length, 0);
+  const dataBytes = totalSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (const arr of chunks) {
+    for (let i = 0; i < arr.length; i++) {
+      view.setInt16(offset, arr[i], true);
+      offset += 2;
+    }
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
 }
 
 class WhisperLiveKitAdapter implements SttAdapter {

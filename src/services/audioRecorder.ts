@@ -11,7 +11,7 @@ export class LocalAudioSession {
   private audioUrl: string | null = null;
   private externalUrl: string | null = null;
   private ownsExternalUrl = false;
-  private liveAudio: HTMLAudioElement | null = null;
+  private bufferSource: AudioBufferSourceNode | null = null;
   private player: HTMLAudioElement | null = null;
   private stopTimer: number | null = null;
   private startedAtMs = 0;
@@ -91,48 +91,45 @@ export class LocalAudioSession {
     this.externalUrl = url;
     this.ownsExternalUrl = typeof source !== 'string';
 
-    const audio = new Audio(url);
-    audio.crossOrigin = 'anonymous';
-    audio.preload = 'auto';
-    this.liveAudio = audio;
+    const rawBytes =
+      typeof source === 'string'
+        ? await (await fetch(source)).arrayBuffer()
+        : await source.arrayBuffer();
 
     const ctx = new AudioContext();
     this.audioCtx = ctx;
-    const node = ctx.createMediaElementSource(audio);
-    const dest = ctx.createMediaStreamDestination();
-    node.connect(dest);
-    node.connect(ctx.destination); // user hears the real meeting audio live
-
-    if (startSec > 0) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      audio.onloadedmetadata = () => {
-        audio.currentTime = startSec;
-        resolve();
-      };
-      audio.onerror = () => resolve();
-      await promise;
-    }
-
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
-    await audio.play().catch(() => {});
+
+    const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
+    const node = ctx.createBufferSource();
+    node.buffer = decoded;
+    this.bufferSource = node;
+
+    const dest = ctx.createMediaStreamDestination();
+    node.connect(dest);
+    node.connect(ctx.destination);
+    node.start(0, Math.max(0, startSec));
+
     this.startedAtMs = Date.now() - startSec * 1000;
     return { stream: dest.stream, url };
   }
 
   getElapsedSec(): number {
-    if (this.liveAudio && !Number.isNaN(this.liveAudio.currentTime)) {
-      return this.liveAudio.currentTime;
-    }
     if (!this.startedAtMs) return 0;
     return (Date.now() - this.startedAtMs) / 1000;
   }
 
   async stop(): Promise<string | null> {
-    if (this.liveAudio) {
-      this.liveAudio.pause();
-      this.liveAudio = null;
+    if (this.bufferSource) {
+      try {
+        this.bufferSource.stop();
+      } catch {
+        // Already ended
+      }
+      this.bufferSource.disconnect();
+      this.bufferSource = null;
     }
     const rec = this.mediaRecorder;
     if (rec && rec.state !== 'inactive') {
@@ -200,9 +197,14 @@ export class LocalAudioSession {
 
   dispose(): void {
     this.stopPlayback();
-    if (this.liveAudio) {
-      this.liveAudio.pause();
-      this.liveAudio = null;
+    if (this.bufferSource) {
+      try {
+        this.bufferSource.stop();
+      } catch {
+        // Already ended
+      }
+      this.bufferSource.disconnect();
+      this.bufferSource = null;
     }
     this.releaseStreams();
     if (this.audioUrl) {
