@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applySteeringChatInstruction,
+  mergeBackgroundAgentItems,
   runProofreaderAndSynthesizerAgent,
   synthesizeMinutesOffline,
 } from '../engine/agenticMinutes';
@@ -141,6 +142,8 @@ export function useMeetingSession() {
   const pendingSynthRef = useRef<TranscriptUtterance[]>([]);
   const synthTimerRef = useRef<number | null>(null);
   const flashItemsTimerRef = useRef<number | null>(null);
+  const steeringEpochRef = useRef(0);
+  const proofreadAbortRef = useRef<AbortController | null>(null);
   const speakersRef = useRef(speakers);
   const proxyRef = useRef(proxyCaps);
 
@@ -474,6 +477,11 @@ export function useMeetingSession() {
           synthTimerRef.current = window.setTimeout(() => {
             const batch = pendingSynthRef.current.splice(0, pendingSynthRef.current.length);
             if (batch.length === 0) return;
+            const startedEpoch = steeringEpochRef.current;
+            const startedAtMs = Date.now();
+            proofreadAbortRef.current?.abort();
+            const controller = new AbortController();
+            proofreadAbortRef.current = controller;
             setIsSyncingAgent(true);
             void runProofreaderAndSynthesizerAgent({
               currentItems: structuredItemsRef.current,
@@ -483,10 +491,13 @@ export function useMeetingSession() {
               glossary: glossaryRef.current,
               settings,
               proxy: proxyRef.current,
+              signal: controller.signal,
             }).then((res) => {
-              setIsSyncingAgent(false);
-              if (!res) return;
-              setStructuredItems(res.items);
+              if (proofreadAbortRef.current === controller) setIsSyncingAgent(false);
+              if (!res || startedEpoch !== steeringEpochRef.current) return;
+              setStructuredItems((latest) =>
+                mergeBackgroundAgentItems(latest, res.items, startedAtMs),
+              );
               if (res.newGlossaryRules.length > 0) {
                 let curGlossary = glossaryRef.current;
                 let curUtts = utterancesRef.current;
@@ -1143,6 +1154,11 @@ export function useMeetingSession() {
     async (instruction: string) => {
       const clean = instruction.trim();
       if (!clean) return;
+      steeringEpochRef.current += 1;
+      proofreadAbortRef.current?.abort();
+      proofreadAbortRef.current = null;
+      setIsSyncingAgent(false);
+
       const ts = Math.floor(elapsedRef.current);
       setSteeringMessages((prev) => [
         ...prev,

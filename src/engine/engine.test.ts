@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applySteeringChatInstruction,
   exportStructuredMinutesMarkdown,
+  mergeBackgroundAgentItems,
   synthesizeMinutesOffline,
 } from './agenticMinutes';
 import { parseComposerInput, parsePreFlightPaste } from './composerParser';
@@ -310,5 +311,95 @@ describe('v4 Agentic Live Minutes & Real-Time Steering Chat', () => {
     });
     expect(md).toContain('### 추가 질의');
     expect(md).toContain('```mermaid');
+  });
+
+  it('prevents stale background proofreader from overwriting concurrent human Steering edits', () => {
+    const agentStartedAt = 1000;
+    const latestAfterHumanSteer = [
+      {
+        id: 'mi-1',
+        agenda: '증언',
+        kind: 'decision' as const,
+        summary: '높은 분을 많이 마주쳤고 인사를 안 받으심',
+        speakers: ['하니'],
+        timestampSec: 47,
+        rawEvidence: '...',
+        provenance: 'human' as const,
+        updatedAtMs: 1500,
+      },
+      {
+        id: 'mi-human-new',
+        agenda: '증언',
+        kind: 'decision' as const,
+        summary: '원거리 김팀장: 2억 보류 반대',
+        speakers: ['김팀장'],
+        timestampSec: 50,
+        rawEvidence: '[Steering]',
+        provenance: 'human' as const,
+        updatedAtMs: 1600,
+      },
+    ];
+    const staleAgentProposal = [
+      {
+        id: 'mi-1',
+        agenda: '증언',
+        kind: 'point' as const,
+        summary: '높은 볼에 많이 맞으셨고 인사 안 받으심',
+        speakers: ['하니'],
+        timestampSec: 47,
+        rawEvidence: '...',
+        provenance: 'verified' as const,
+        updatedAtMs: 1200,
+      },
+      {
+        id: 'mi-ai-new',
+        agenda: '증언',
+        kind: 'point' as const,
+        summary: '후속 질문 정리',
+        speakers: ['국회의원'],
+        timestampSec: 55,
+        rawEvidence: '...',
+        provenance: 'ai' as const,
+        updatedAtMs: 1200,
+      },
+    ];
+
+    const merged = mergeBackgroundAgentItems(latestAfterHumanSteer, staleAgentProposal, agentStartedAt);
+    expect(merged.find((i) => i.id === 'mi-1')?.summary).toBe('높은 분을 많이 마주쳤고 인사를 안 받으심');
+    expect(merged.find((i) => i.id === 'mi-1')?.provenance).toBe('human');
+    expect(merged.some((i) => i.id === 'mi-human-new')).toBe(true);
+    expect(merged.some((i) => i.id === 'mi-ai-new')).toBe(true);
+  });
+
+  it('infers and corrects a misheard phrase when user supplies ONLY the corrected text', async () => {
+    const currentItems = [
+      {
+        id: 'mi-1',
+        agenda: '추가 질의',
+        kind: 'point' as const,
+        summary: '데뷔 초반부터 어떤 높은 볼에 맞으셨어요 인사를 안 받으심',
+        speakers: ['하니'],
+        timestampSec: 47,
+        rawEvidence: '높은 볼에 맞으셨어요',
+        provenance: 'ai' as const,
+        updatedAtMs: 1000,
+      },
+    ];
+    const patch = await applySteeringChatInstruction({
+      instruction: '높은 분을 마주쳤어요야',
+      currentItems,
+      recentUtterances: [],
+      currentAgenda: '추가 질의',
+      elapsedSec: 52,
+      speakers: SPEAKERS,
+      glossary: [],
+      settings: DEFAULT_SETTINGS,
+      proxy: { hasAssemblyAi: false, hasOpenAi: false, hasOpenRouter: false },
+    });
+    expect(patch.items[0].summary).toContain('높은 분을 마주쳤어요');
+    expect(patch.items[0].provenance).toBe('human');
+    expect(patch.newGlossaryRules).toEqual([
+      { wrong: '높은 볼에 맞으셨어요', right: '높은 분을 마주쳤어요' },
+    ]);
   });
 });

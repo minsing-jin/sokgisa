@@ -111,6 +111,7 @@ export async function runProofreaderAndSynthesizerAgent(params: {
   glossary: GlossaryEntry[];
   settings: AppSettings;
   proxy: ServerProxyCapabilities;
+  signal?: AbortSignal;
 }): Promise<AgenticSyncResult | null> {
   const { endpoint, headers, model } = resolveLlmEndpoint(params.settings, params.proxy);
   if (!endpoint || params.recentUtterances.length === 0) return null;
@@ -145,6 +146,7 @@ export async function runProofreaderAndSynthesizerAgent(params: {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
+      signal: params.signal,
       body: JSON.stringify({
         model,
         temperature: 0.1,
@@ -264,6 +266,38 @@ export async function runProofreaderAndSynthesizerAgent(params: {
 }
 
 /**
+ * Concurrency-safe merger between background Proofreader Agent results and
+ * live human Steering edits (Human-Always-Wins invariant):
+ * - Any existing item already locked by human (`provenance === 'human'`) or
+ *   modified after `agentStartedAtMs` is NEVER overwritten by the background agent.
+ * - Any new human item added while the background agent was in-flight is preserved.
+ */
+export function mergeBackgroundAgentItems(
+  latestItems: StructuredMinutesItem[],
+  agentProposedItems: StructuredMinutesItem[],
+  agentStartedAtMs: number,
+): StructuredMinutesItem[] {
+  const proposedById = new Map(agentProposedItems.map((i) => [i.id, i]));
+  const seenIds = new Set<string>();
+
+  const merged = latestItems.map((cur) => {
+    seenIds.add(cur.id);
+    const prop = proposedById.get(cur.id);
+    if (!prop) return cur;
+    if (cur.provenance === 'human' || cur.updatedAtMs > agentStartedAtMs) {
+      return cur;
+    }
+    return prop;
+  });
+
+  for (const prop of agentProposedItems) {
+    if (!seenIds.has(prop.id)) {
+      merged.push(prop);
+    }
+  }
+  return merged;
+}
+/**
  * Real-Time Natural-Language Steering Chat Agent.
  * The human NEVER hunts typos word-by-word or memorizes shortcuts — they simply
  * tell the agent what happened or how to fix/fill/structure the minutes:
@@ -312,8 +346,8 @@ export async function applySteeringChatInstruction(params: {
                 'You are an autonomous real-time Meeting Minutes Steering Agent.',
                 'The human director just typed a short steering instruction during a live meeting.',
                 'Execute it IMMEDIATELY onto CURRENT_MINUTES with surgical precision:',
+                '- IMPLICIT TYPO CORRECTION: The user will often give ONLY the correct phrase without quoting the misheard text (e.g. "높은 분을 마주쳤어요야" or "마주쳤어요"). Infer which phonetically/contextually broken span in CURRENT_MINUTES or RECENT_RAW_TRANSCRIPT they are correcting, replace it in the matching bullet, lock that bullet as human-steered, and emit the inferred {wrong, right} pair in glossaryFixes!',
                 '- If the user supplies unheard/distant speech or a decision -> ADD or UPDATE a bullet and mark it human-locked.',
-                '- If the user corrects a misheard word -> UPDATE the affected bullet(s) AND return it in glossaryFixes so future STT & past text also update.',
                 '- If the user asks to remove/prune fluff -> put those item ids in deleteIds.',
                 '- If the user asks for an architecture/flow diagram or Mermaid -> generate clean Mermaid code in "mermaid" (without ``` fences).',
                 'Reply in the SAME language as the user instruction with a super concise 1-line confirmation (e.g. "✓ 증언 수정 + 용어집 반영").',
@@ -467,6 +501,91 @@ export async function applySteeringChatInstruction(params: {
       reply: `✓ "${wrong} → ${right}" 반영 및 용어집 등록`,
       affectedItemIds: affected,
     };
+  }
+
+  // Implicit target-free typo correction (offline fallback):
+  // e.g. user types ONLY "높은 분을 마주쳤어요야" without quoting "높은 볼에 맞으셨어요"
+  const implicitMatch = trimmed.match(
+    /^(?:방금\s*)?(.+?)(?:(?:이)?야|에요|예요|임|이야|라고\s*고쳐|로\s*수정|로\s*바꿔|였어|였음|맞아)[.!?]?$/,
+  );
+  if (implicitMatch && params.currentItems.length > 0) {
+    const right = implicitMatch[1].replace(/^['"`]|['"`]$/g, '').trim();
+    const rightTokens = right.split(/\s+/).filter(Boolean);
+    if (right.length >= 2 && rightTokens.length <= 6) {
+      const toJamo = (s: string): string => {
+        let out = '';
+        for (const ch of s) {
+          const code = ch.charCodeAt(0);
+          if (code >= 0xac00 && code <= 0xd7a3) {
+            const n = code - 0xac00;
+            const cho = Math.floor(n / 588);
+            const jung = Math.floor((n % 588) / 28);
+            const jong = n % 28;
+            out += String.fromCharCode(0x1100 + cho, 0x1161 + jung) + (jong ? String.fromCharCode(0x11a7 + jong) : '');
+          } else if (!/\s/.test(ch)) {
+            out += ch.toLowerCase();
+          }
+        }
+        return out;
+      };
+      const jamoSim = (a: string, b: string): number => {
+        const ja = toJamo(a);
+        const jb = toJamo(b);
+        if (ja.length < 2 || jb.length < 2) return 0;
+        const bigrams = (s: string) => {
+          const m = new Map<string, number>();
+          for (let i = 0; i < s.length - 1; i++) {
+            const g = s.slice(i, i + 2);
+            m.set(g, (m.get(g) ?? 0) + 1);
+          }
+          return m;
+        };
+        const ma = bigrams(ja);
+        const mb = bigrams(jb);
+        let inter = 0;
+        for (const [g, ca] of ma) {
+          const cb = mb.get(g);
+          if (cb) inter += Math.min(ca, cb);
+        }
+        return (2 * inter) / (ja.length - 1 + jb.length - 1);
+      };
+
+      let best = { idx: -1, span: '', score: 0 };
+      const startIdx = Math.max(0, params.currentItems.length - 6);
+      for (let idx = params.currentItems.length - 1; idx >= startIdx; idx--) {
+        const tokens = params.currentItems[idx].summary.split(/\s+/).filter(Boolean);
+        const minW = Math.max(1, rightTokens.length - 1);
+        const maxW = Math.min(tokens.length, rightTokens.length + 1);
+        for (let w = minW; w <= maxW; w++) {
+          for (let s = 0; s <= tokens.length - w; s++) {
+            const span = tokens.slice(s, s + w).join(' ').replace(/[.,!?]+$/, '');
+            if (!span || span === right) continue;
+            const score = jamoSim(span, right);
+            if (score > best.score) best = { idx, span, score };
+          }
+        }
+      }
+
+      if (best.idx !== -1 && best.score >= 0.5) {
+        const tempGlossary: GlossaryEntry[] = [
+          { id: 'off-imp', wrong: best.span, right, appliedCount: 1, createdAt: nowMs },
+        ];
+        const affected: string[] = [];
+        const nextItems = params.currentItems.map((item) => {
+          const applied = applyGlossaryToText(item.summary, tempGlossary);
+          if (applied.replacements === 0) return item;
+          affected.push(item.id);
+          return { ...item, summary: applied.text, provenance: 'human' as const, updatedAtMs: nowMs };
+        });
+        return {
+          items: nextItems,
+          newGlossaryRules: [{ wrong: best.span, right }],
+          mermaid: params.currentMermaid,
+          reply: `✓ 자동 매칭 수정: "${best.span} → ${right}" (● 확정 + 용어집 등록)`,
+          affectedItemIds: affected,
+        };
+      }
+    }
   }
 
   const newId = `mi-steer-${nowMs}`;
