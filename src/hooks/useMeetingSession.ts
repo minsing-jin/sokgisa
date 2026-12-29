@@ -523,7 +523,7 @@ export function useMeetingSession() {
                 ]);
               }
             });
-          }, 3500);
+          }, 1200);
 
           setBlocks((prevBlocks) => {
             const { blocks: nextBlocks, newLedgerItems, settledBlocks } = ingestUtteranceIntoBlocks({

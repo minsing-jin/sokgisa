@@ -15,7 +15,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   openaiApiKey: '',
   openrouterApiKey: '',
   llmBaseUrl: 'https://api.openai.com/v1',
-  llmModel: 'google/gemini-flash-latest',
+  llmModel: 'google/gemini-3.1-flash-lite',
   whisperLiveKitUrl: 'ws://127.0.0.1:8000/asr',
   captureTabAudio: false,
 };

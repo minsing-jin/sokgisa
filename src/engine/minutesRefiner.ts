@@ -201,7 +201,7 @@ export function resolveLlmEndpoint(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${settings.openrouterApiKey.trim()}`,
       },
-      model: settings.llmModel.trim() || 'google/gemini-flash-latest',
+      model: settings.llmModel.trim() || 'google/gemini-3.1-flash-lite',
     };
   }
   if (settings.openaiApiKey.trim()) {
@@ -219,7 +219,7 @@ export function resolveLlmEndpoint(
     return {
       endpoint: '/api/llm/chat',
       headers: { 'Content-Type': 'application/json' },
-      model: proxy.hasOpenRouter ? 'google/gemini-flash-latest' : 'gpt-4o-mini',
+      model: proxy.hasOpenRouter ? 'google/gemini-3.1-flash-lite' : 'gpt-4o-mini',
     };
   }
   return { endpoint: null, headers: {}, model: '' };

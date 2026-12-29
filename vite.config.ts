@@ -95,7 +95,7 @@ function localApiProxyPlugin(): Plugin {
             ? 'https://openrouter.ai/api/v1/chat/completions'
             : 'https://api.openai.com/v1/chat/completions';
           if (useOpenRouter && !String(parsed.model || '').includes('/')) {
-            parsed.model = 'google/gemini-flash-latest';
+            parsed.model = 'google/gemini-3.1-flash-lite';
           }
           const upstream = await fetch(endpoint, {
             method: 'POST',

@@ -149,9 +149,10 @@ export async function runProofreaderAndSynthesizerAgent(params: {
       signal: params.signal,
       body: JSON.stringify({
         model,
-        temperature: 0.1,
-        max_tokens: 650,
+        temperature: 0,
+        max_tokens: 360,
         reasoning: { effort: 'none' },
+        provider: { sort: 'latency' },
         response_format: { type: 'json_object' },
         messages: [
           {
@@ -297,6 +298,132 @@ export function mergeBackgroundAgentItems(
   }
   return merged;
 }
+function toKoreanJamo(s: string): string {
+  let out = '';
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0xac00 && code <= 0xd7a3) {
+      const n = code - 0xac00;
+      const cho = Math.floor(n / 588);
+      const jung = Math.floor((n % 588) / 28);
+      const jong = n % 28;
+      out +=
+        String.fromCharCode(0x1100 + cho, 0x1161 + jung) +
+        (jong ? String.fromCharCode(0x11a7 + jong) : '');
+    } else if (!/\s/.test(ch)) {
+      out += ch.toLowerCase();
+    }
+  }
+  return out;
+}
+
+function jamoDiceSimilarity(a: string, b: string): number {
+  const ja = toKoreanJamo(a);
+  const jb = toKoreanJamo(b);
+  if (ja.length < 2 || jb.length < 2) return 0;
+  const bigrams = (s: string) => {
+    const m = new Map<string, number>();
+    for (let i = 0; i < s.length - 1; i++) {
+      const g = s.slice(i, i + 2);
+      m.set(g, (m.get(g) ?? 0) + 1);
+    }
+    return m;
+  };
+  const ma = bigrams(ja);
+  const mb = bigrams(jb);
+  let inter = 0;
+  for (const [g, ca] of ma) {
+    const cb = mb.get(g);
+    if (cb) inter += Math.min(ca, cb);
+  }
+  return (2 * inter) / (ja.length - 1 + jb.length - 1);
+}
+
+/**
+ * 0ms Local Fast-Path for unambiguous typo corrections (explicit arrow OR high-confidence
+ * Korean jamo phonetic match on recent bullets). Avoids network RTT completely!
+ */
+export function tryLocalTypoPatch(
+  trimmed: string,
+  currentItems: StructuredMinutesItem[],
+  currentMermaid: string | undefined,
+  nowMs: number,
+  minJamoScore: number,
+): SteeringPatchResult | null {
+  if (currentItems.length === 0) return null;
+
+  const arrowMatch = trimmed.match(
+    /^(.+?)\s*(?:아니고|->|→|=)\s*(.+?)(?:(?:이)?야|에요|예요|임|로\s*고쳐줘|로\s*바꿔줘)?[.!?]?$/,
+  );
+  if (arrowMatch) {
+    const wrong = arrowMatch[1].replace(/^방금\s*/, '').trim();
+    const right = arrowMatch[2].trim();
+    if (!wrong || !right || wrong === right) return null;
+    const tempGlossary: GlossaryEntry[] = [
+      { id: 'fast-arrow', wrong, right, appliedCount: 1, createdAt: nowMs },
+    ];
+    const affected: string[] = [];
+    const nextItems = currentItems.map((item) => {
+      const applied = applyGlossaryToText(item.summary, tempGlossary);
+      if (applied.replacements === 0) return item;
+      affected.push(item.id);
+      return { ...item, summary: applied.text, provenance: 'human' as const, updatedAtMs: nowMs };
+    });
+    if (affected.length === 0) return null;
+    return {
+      items: nextItems,
+      newGlossaryRules: [{ wrong, right }],
+      mermaid: currentMermaid,
+      reply: `✓ 즉시 수정(0ms): "${wrong} → ${right}" (● 확정 + 용어집 등록)`,
+      affectedItemIds: affected,
+    };
+  }
+
+  const implicitMatch = trimmed.match(
+    /^(?:방금\s*)?(.+?)(?:(?:이)?야|에요|예요|임|이야|라고\s*고쳐|로\s*수정|로\s*바꿔|였어|였음|맞아)[.!?]?$/,
+  );
+  if (!implicitMatch) return null;
+  const right = implicitMatch[1].replace(/^['"`]|['"`]$/g, '').trim();
+  const rightTokens = right.split(/\s+/).filter(Boolean);
+  if (right.length < 2 || rightTokens.length > 6) return null;
+
+  let best = { idx: -1, span: '', score: 0 };
+  const startIdx = Math.max(0, currentItems.length - 6);
+  for (let idx = currentItems.length - 1; idx >= startIdx; idx--) {
+    const tokens = currentItems[idx].summary.split(/\s+/).filter(Boolean);
+    const minW = Math.max(1, rightTokens.length - 1);
+    const maxW = Math.min(tokens.length, rightTokens.length + 1);
+    for (let w = minW; w <= maxW; w++) {
+      for (let s = 0; s <= tokens.length - w; s++) {
+        const span = tokens.slice(s, s + w).join(' ').replace(/[.,!?]+$/, '');
+        if (!span || span === right) continue;
+        const score = jamoDiceSimilarity(span, right);
+        if (score > best.score) best = { idx, span, score };
+      }
+    }
+  }
+
+  if (best.idx === -1 || best.score < minJamoScore) return null;
+  const tempGlossary: GlossaryEntry[] = [
+    { id: 'fast-imp', wrong: best.span, right, appliedCount: 1, createdAt: nowMs },
+  ];
+  const affected: string[] = [];
+  const nextItems = currentItems.map((item) => {
+    const applied = applyGlossaryToText(item.summary, tempGlossary);
+    if (applied.replacements === 0) return item;
+    affected.push(item.id);
+    return { ...item, summary: applied.text, provenance: 'human' as const, updatedAtMs: nowMs };
+  });
+  if (affected.length === 0) return null;
+  return {
+    items: nextItems,
+    newGlossaryRules: [{ wrong: best.span, right }],
+    mermaid: currentMermaid,
+    reply: `✓ 즉시 자동 매칭(0ms): "${best.span} → ${right}" (● 확정 + 용어집 등록)`,
+    affectedItemIds: affected,
+  };
+}
+
 /**
  * Real-Time Natural-Language Steering Chat Agent.
  * The human NEVER hunts typos word-by-word or memorizes shortcuts — they simply
@@ -321,13 +448,22 @@ export async function applySteeringChatInstruction(params: {
 }): Promise<SteeringPatchResult> {
   const { endpoint, headers, model } = resolveLlmEndpoint(params.settings, params.proxy);
   const nowMs = Date.now();
+  const trimmed = params.instruction.trim();
+
+  // 0ms Instant Local Fast-Path for unambiguous typo fixes (explicit arrow OR high-confidence jamo match)
+  const hasExtraActionCue = /(?:확정|잠가|잠궈|결정|보류|삭제|빼줘|지워|안건|mermaid|머메이드|다이어그램|구조도|그리고)/i.test(trimmed);
+  if (!hasExtraActionCue) {
+    const instant = tryLocalTypoPatch(trimmed, params.currentItems, params.currentMermaid, nowMs, 0.58);
+    if (instant) return instant;
+  }
 
   if (endpoint) {
     const speakerMap = new Map(params.speakers.map((s) => [s.id, s.name]));
     const recentRaw = params.recentUtterances
-      .slice(-8)
+      .slice(-5)
       .map((u) => `[${formatTime(u.timestampSec)}] ${speakerMap.get(u.speakerId) ?? 'Speaker'}: ${u.rawText}`)
       .join('\n');
+    const wantsDiagram = /mermaid|머메이드|다이어그램|구조도|흐름도|아키텍처/i.test(trimmed);
 
     try {
       const res = await fetch(endpoint, {
@@ -335,9 +471,10 @@ export async function applySteeringChatInstruction(params: {
         headers,
         body: JSON.stringify({
           model,
-          temperature: 0.1,
-          max_tokens: 750,
+          temperature: 0,
+          max_tokens: wantsDiagram ? 700 : 400,
           reasoning: { effort: 'none' },
+          provider: { sort: 'latency' },
           response_format: { type: 'json_object' },
           messages: [
             {
@@ -367,7 +504,7 @@ export async function applySteeringChatInstruction(params: {
                 `CURRENT_TIME_SEC: ${Math.floor(params.elapsedSec)}`,
                 `CURRENT_AGENDA: ${params.currentAgenda}`,
                 `ROSTER: ${params.speakers.map((s) => s.name).join(', ')}`,
-                `CURRENT_MINUTES:\n${JSON.stringify(params.currentItems.map((i) => ({ id: i.id, agenda: i.agenda, kind: i.kind, summary: i.summary, speakers: i.speakers, timestampSec: i.timestampSec })))}`,
+                `CURRENT_MINUTES:\n${JSON.stringify(params.currentItems.slice(-14).map((i) => ({ id: i.id, agenda: i.agenda, kind: i.kind, summary: i.summary, speakers: i.speakers, timestampSec: i.timestampSec })))}`,
                 `RECENT_RAW_TRANSCRIPT:\n${recentRaw || '(none)'}`,
                 `USER_STEERING_INSTRUCTION: ${params.instruction}`,
               ].join('\n'),
@@ -479,114 +616,8 @@ export async function applySteeringChatInstruction(params: {
   }
 
   // Deterministic offline fallback when no LLM API key is active
-  const trimmed = params.instruction.trim();
-  const arrowMatch = trimmed.match(/^(.+?)\s*(?:아니고|->|→|=)\s*(.+?)(?:야|임|로\s*고쳐줘|로\s*바꿔줘)?$/);
-  if (arrowMatch) {
-    const wrong = arrowMatch[1].replace(/^방금\s*/, '').trim();
-    const right = arrowMatch[2].trim();
-    const tempGlossary: GlossaryEntry[] = [
-      { id: 'off-1', wrong, right, appliedCount: 1, createdAt: nowMs },
-    ];
-    const affected: string[] = [];
-    const nextItems = params.currentItems.map((item) => {
-      const applied = applyGlossaryToText(item.summary, tempGlossary);
-      if (applied.replacements === 0) return item;
-      affected.push(item.id);
-      return { ...item, summary: applied.text, provenance: 'human' as const, updatedAtMs: nowMs };
-    });
-    return {
-      items: nextItems,
-      newGlossaryRules: [{ wrong, right }],
-      mermaid: params.currentMermaid,
-      reply: `✓ "${wrong} → ${right}" 반영 및 용어집 등록`,
-      affectedItemIds: affected,
-    };
-  }
-
-  // Implicit target-free typo correction (offline fallback):
-  // e.g. user types ONLY "높은 분을 마주쳤어요야" without quoting "높은 볼에 맞으셨어요"
-  const implicitMatch = trimmed.match(
-    /^(?:방금\s*)?(.+?)(?:(?:이)?야|에요|예요|임|이야|라고\s*고쳐|로\s*수정|로\s*바꿔|였어|였음|맞아)[.!?]?$/,
-  );
-  if (implicitMatch && params.currentItems.length > 0) {
-    const right = implicitMatch[1].replace(/^['"`]|['"`]$/g, '').trim();
-    const rightTokens = right.split(/\s+/).filter(Boolean);
-    if (right.length >= 2 && rightTokens.length <= 6) {
-      const toJamo = (s: string): string => {
-        let out = '';
-        for (const ch of s) {
-          const code = ch.charCodeAt(0);
-          if (code >= 0xac00 && code <= 0xd7a3) {
-            const n = code - 0xac00;
-            const cho = Math.floor(n / 588);
-            const jung = Math.floor((n % 588) / 28);
-            const jong = n % 28;
-            out += String.fromCharCode(0x1100 + cho, 0x1161 + jung) + (jong ? String.fromCharCode(0x11a7 + jong) : '');
-          } else if (!/\s/.test(ch)) {
-            out += ch.toLowerCase();
-          }
-        }
-        return out;
-      };
-      const jamoSim = (a: string, b: string): number => {
-        const ja = toJamo(a);
-        const jb = toJamo(b);
-        if (ja.length < 2 || jb.length < 2) return 0;
-        const bigrams = (s: string) => {
-          const m = new Map<string, number>();
-          for (let i = 0; i < s.length - 1; i++) {
-            const g = s.slice(i, i + 2);
-            m.set(g, (m.get(g) ?? 0) + 1);
-          }
-          return m;
-        };
-        const ma = bigrams(ja);
-        const mb = bigrams(jb);
-        let inter = 0;
-        for (const [g, ca] of ma) {
-          const cb = mb.get(g);
-          if (cb) inter += Math.min(ca, cb);
-        }
-        return (2 * inter) / (ja.length - 1 + jb.length - 1);
-      };
-
-      let best = { idx: -1, span: '', score: 0 };
-      const startIdx = Math.max(0, params.currentItems.length - 6);
-      for (let idx = params.currentItems.length - 1; idx >= startIdx; idx--) {
-        const tokens = params.currentItems[idx].summary.split(/\s+/).filter(Boolean);
-        const minW = Math.max(1, rightTokens.length - 1);
-        const maxW = Math.min(tokens.length, rightTokens.length + 1);
-        for (let w = minW; w <= maxW; w++) {
-          for (let s = 0; s <= tokens.length - w; s++) {
-            const span = tokens.slice(s, s + w).join(' ').replace(/[.,!?]+$/, '');
-            if (!span || span === right) continue;
-            const score = jamoSim(span, right);
-            if (score > best.score) best = { idx, span, score };
-          }
-        }
-      }
-
-      if (best.idx !== -1 && best.score >= 0.5) {
-        const tempGlossary: GlossaryEntry[] = [
-          { id: 'off-imp', wrong: best.span, right, appliedCount: 1, createdAt: nowMs },
-        ];
-        const affected: string[] = [];
-        const nextItems = params.currentItems.map((item) => {
-          const applied = applyGlossaryToText(item.summary, tempGlossary);
-          if (applied.replacements === 0) return item;
-          affected.push(item.id);
-          return { ...item, summary: applied.text, provenance: 'human' as const, updatedAtMs: nowMs };
-        });
-        return {
-          items: nextItems,
-          newGlossaryRules: [{ wrong: best.span, right }],
-          mermaid: params.currentMermaid,
-          reply: `✓ 자동 매칭 수정: "${best.span} → ${right}" (● 확정 + 용어집 등록)`,
-          affectedItemIds: affected,
-        };
-      }
-    }
-  }
+  const offlineTypo = tryLocalTypoPatch(trimmed, params.currentItems, params.currentMermaid, nowMs, 0.5);
+  if (offlineTypo) return offlineTypo;
 
   const newId = `mi-steer-${nowMs}`;
   const kind: MinutesItemKind = DECISION_CUE.test(trimmed)
