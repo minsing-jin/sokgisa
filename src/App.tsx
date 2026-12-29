@@ -73,7 +73,10 @@ export function App() {
 
       if (e.key === 'Enter') {
         e.preventDefault();
-        s.setComposerOpen(true);
+        if (!s.steerOpen) s.setSteerOpen(true);
+        window.setTimeout(() => {
+          document.querySelector<HTMLInputElement>('.steer-inp')?.focus();
+        }, 20);
         return;
       }
 
@@ -201,6 +204,7 @@ export function App() {
             open={s.steerOpen}
             messages={s.steeringMessages}
             isBusy={s.isSteeringBusy}
+            pendingCount={s.steeringPendingCount}
             canUndo={Boolean(s.undoToast)}
             onSend={(inst) => void s.sendSteeringInstruction(inst)}
             onUndo={s.undoLastEdit}

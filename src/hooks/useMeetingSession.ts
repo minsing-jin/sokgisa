@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applySteeringChatInstruction,
   mergeBackgroundAgentItems,
+  mergeSteeringPatch,
   runProofreaderAndSynthesizerAgent,
   synthesizeMinutesOffline,
 } from '../engine/agenticMinutes';
@@ -144,6 +145,9 @@ export function useMeetingSession() {
   const flashItemsTimerRef = useRef<number | null>(null);
   const steeringEpochRef = useRef(0);
   const proofreadAbortRef = useRef<AbortController | null>(null);
+  const steeringQueueRef = useRef<string[]>([]);
+  const steeringRunningRef = useRef(false);
+  const [steeringPendingCount, setSteeringPendingCount] = useState(0);
   const speakersRef = useRef(speakers);
   const proxyRef = useRef(proxyCaps);
 
@@ -180,11 +184,14 @@ export function useMeetingSession() {
       sttRef.current?.stop();
       shadowSttRef.current?.stop();
       audioRef.current?.dispose();
+      proofreadAbortRef.current?.abort();
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
       if (fqTimerRef.current !== null) window.clearTimeout(fqTimerRef.current);
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
       if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
       if (demoPlayTimerRef.current !== null) window.clearTimeout(demoPlayTimerRef.current);
+      if (synthTimerRef.current !== null) window.clearTimeout(synthTimerRef.current);
+      if (flashItemsTimerRef.current !== null) window.clearTimeout(flashItemsTimerRef.current);
     };
   }, []);
 
@@ -221,6 +228,10 @@ export function useMeetingSession() {
 
   const undoLastEdit = useCallback(() => {
     if (!undoToast) return;
+    steeringEpochRef.current += 1;
+    proofreadAbortRef.current?.abort();
+    proofreadAbortRef.current = null;
+    setIsSyncingAgent(false);
     setBlocks(undoToast.blocks);
     setLedger(undoToast.ledger);
     setSpeakers(undoToast.speakers);
@@ -1150,6 +1161,78 @@ export function useMeetingSession() {
     setPhase('minutes');
   }, [title, verifyCards, settings]);
 
+  const drainSteeringQueue = useCallback(async () => {
+    if (steeringRunningRef.current) return;
+    steeringRunningRef.current = true;
+    setIsSteeringBusy(true);
+    try {
+      while (steeringQueueRef.current.length > 0) {
+        const clean = steeringQueueRef.current.shift()!;
+        setSteeringPendingCount(steeringQueueRef.current.length);
+
+        steeringEpochRef.current += 1;
+        proofreadAbortRef.current?.abort();
+        proofreadAbortRef.current = null;
+        setIsSyncingAgent(false);
+        pushUndo('Steering 반영');
+
+        const patch = await applySteeringChatInstruction({
+          instruction: clean,
+          currentItems: structuredItemsRef.current,
+          recentUtterances: utterancesRef.current,
+          currentAgenda: agendaRef.current,
+          elapsedSec: elapsedRef.current,
+          speakers: speakersRef.current,
+          glossary: glossaryRef.current,
+          currentMermaid: mermaidRef.current,
+          settings,
+          proxy: proxyRef.current,
+        });
+
+        setStructuredItems((latest) => {
+          const merged = mergeSteeringPatch(latest, patch);
+          structuredItemsRef.current = merged;
+          return merged;
+        });
+        if (patch.mermaid) {
+          mermaidRef.current = patch.mermaid;
+          setMermaid(patch.mermaid);
+        }
+        if (patch.newGlossaryRules.length > 0) {
+          let curG = glossaryRef.current;
+          let curU = utterancesRef.current;
+          for (const r of patch.newGlossaryRules) {
+            const applied = addOrUpdateGlossaryRule(curG, curU, r.wrong, r.right);
+            curG = applied.glossary;
+            curU = applied.utterances;
+          }
+          glossaryRef.current = curG;
+          utterancesRef.current = curU;
+          setGlossary(curG);
+          saveGlossary(curG);
+          setUtterances(curU);
+          setBlocks((prev) => applyGlossaryToBlocks(prev, curG));
+          sttRef.current?.updateContextTerms(curG.map((g) => g.right));
+        }
+        flashItemIds(patch.affectedItemIds);
+        setSteeringMessages((prev) => [
+          ...prev,
+          {
+            id: `sm-a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            role: 'agent',
+            text: patch.reply,
+            timestampSec: Math.floor(elapsedRef.current),
+            affectedItemIds: patch.affectedItemIds,
+          },
+        ]);
+      }
+    } finally {
+      steeringRunningRef.current = false;
+      setSteeringPendingCount(0);
+      setIsSteeringBusy(false);
+    }
+  }, [settings, pushUndo, flashItemIds]);
+
   const sendSteeringInstruction = useCallback(
     async (instruction: string) => {
       const clean = instruction.trim();
@@ -1162,54 +1245,13 @@ export function useMeetingSession() {
       const ts = Math.floor(elapsedRef.current);
       setSteeringMessages((prev) => [
         ...prev,
-        { id: `sm-u-${Date.now()}`, role: 'user', text: clean, timestampSec: ts },
+        { id: `sm-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, role: 'user', text: clean, timestampSec: ts },
       ]);
-      setIsSteeringBusy(true);
-      pushUndo('Steering 반영');
-
-      const patch = await applySteeringChatInstruction({
-        instruction: clean,
-        currentItems: structuredItemsRef.current,
-        recentUtterances: utterancesRef.current,
-        currentAgenda: agendaRef.current,
-        elapsedSec: elapsedRef.current,
-        speakers: speakersRef.current,
-        glossary: glossaryRef.current,
-        currentMermaid: mermaidRef.current,
-        settings,
-        proxy: proxyRef.current,
-      });
-
-      setStructuredItems(patch.items);
-      if (patch.mermaid) setMermaid(patch.mermaid);
-      if (patch.newGlossaryRules.length > 0) {
-        let curG = glossaryRef.current;
-        let curU = utterancesRef.current;
-        for (const r of patch.newGlossaryRules) {
-          const applied = addOrUpdateGlossaryRule(curG, curU, r.wrong, r.right);
-          curG = applied.glossary;
-          curU = applied.utterances;
-        }
-        setGlossary(curG);
-        saveGlossary(curG);
-        setUtterances(curU);
-        setBlocks((prev) => applyGlossaryToBlocks(prev, curG));
-        sttRef.current?.updateContextTerms(curG.map((g) => g.right));
-      }
-      flashItemIds(patch.affectedItemIds);
-      setSteeringMessages((prev) => [
-        ...prev,
-        {
-          id: `sm-a-${Date.now()}`,
-          role: 'agent',
-          text: patch.reply,
-          timestampSec: Math.floor(elapsedRef.current),
-          affectedItemIds: patch.affectedItemIds,
-        },
-      ]);
-      setIsSteeringBusy(false);
+      steeringQueueRef.current.push(clean);
+      setSteeringPendingCount(steeringQueueRef.current.length);
+      await drainSteeringQueue();
     },
-    [settings, pushUndo, flashItemIds],
+    [drainSteeringQueue],
   );
 
   const confirmVerifyCard = useCallback((id: string, editedText?: string) => {
@@ -1230,8 +1272,17 @@ export function useMeetingSession() {
     sttRef.current?.stop();
     shadowSttRef.current?.stop();
     audioRef.current?.dispose();
+    proofreadAbortRef.current?.abort();
+    proofreadAbortRef.current = null;
+    steeringQueueRef.current = [];
+    setSteeringPendingCount(0);
+    steeringEpochRef.current += 1;
     if (timerRef.current !== null) window.clearInterval(timerRef.current);
+    if (synthTimerRef.current !== null) window.clearTimeout(synthTimerRef.current);
+    if (flashItemsTimerRef.current !== null) window.clearTimeout(flashItemsTimerRef.current);
     setIsRecording(false);
+    setIsSyncingAgent(false);
+    setIsSteeringBusy(false);
     setElapsedSec(0);
     setUtterances([]);
     setInterimText('');
@@ -1316,6 +1367,7 @@ export function useMeetingSession() {
     steeringMessages,
     isSyncingAgent,
     isSteeringBusy,
+    steeringPendingCount,
     flashedIds,
     steerOpen,
     setSteerOpen,

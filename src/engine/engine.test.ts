@@ -3,6 +3,7 @@ import {
   applySteeringChatInstruction,
   exportStructuredMinutesMarkdown,
   mergeBackgroundAgentItems,
+  mergeSteeringPatch,
   synthesizeMinutesOffline,
 } from './agenticMinutes';
 import { parseComposerInput, parsePreFlightPaste } from './composerParser';
@@ -401,5 +402,52 @@ describe('v4 Agentic Live Minutes & Real-Time Steering Chat', () => {
     expect(patch.newGlossaryRules).toEqual([
       { wrong: '높은 볼에 맞으셨어요', right: '높은 분을 마주쳤어요' },
     ]);
+  });
+
+  it('preserves new live STT bullets that arrive while a Steering LLM call is in-flight', () => {
+    const latestWithConcurrentStt = [
+      {
+        id: 'mi-1',
+        agenda: '안건 1',
+        kind: 'point' as const,
+        summary: '예산 2억 검토',
+        speakers: ['김팀장'],
+        timestampSec: 10,
+        rawEvidence: '...',
+        provenance: 'ai' as const,
+        updatedAtMs: 1000,
+      },
+      {
+        id: 'mi-live-arrived-during-llm',
+        agenda: '안건 1',
+        kind: 'point' as const,
+        summary: '방금 새로 들어온 실시간 발화',
+        speakers: ['박대리'],
+        timestampSec: 18,
+        rawEvidence: '...',
+        provenance: 'ai' as const,
+        updatedAtMs: 1500,
+      },
+    ];
+    const patch = {
+      items: [
+        {
+          ...latestWithConcurrentStt[0],
+          kind: 'decision' as const,
+          summary: '예산 2억 보류 확정',
+          provenance: 'human' as const,
+          updatedAtMs: 1600,
+        },
+      ],
+      deletedIds: [],
+      newGlossaryRules: [],
+      reply: '✓ 확정',
+      affectedItemIds: ['mi-1'],
+    };
+
+    const merged = mergeSteeringPatch(latestWithConcurrentStt, patch);
+    expect(merged).toHaveLength(2);
+    expect(merged[0].summary).toBe('예산 2억 보류 확정');
+    expect(merged[1].id).toBe('mi-live-arrived-during-llm');
   });
 });

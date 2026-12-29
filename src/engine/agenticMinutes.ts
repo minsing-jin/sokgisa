@@ -20,10 +20,39 @@ export interface AgenticSyncResult {
 
 export interface SteeringPatchResult {
   items: StructuredMinutesItem[];
+  deletedIds: string[];
   newGlossaryRules: Array<{ wrong: string; right: string }>;
   mermaid?: string;
   reply: string;
   affectedItemIds: string[];
+}
+
+/**
+ * Concurrency-safe merger for Steering patches: applies updates, deletions,
+ * and newly steered items onto the LIVE `latestItems` array without dropping
+ * new live STT bullets that arrived while the Steering LLM call was in-flight.
+ */
+export function mergeSteeringPatch(
+  latestItems: StructuredMinutesItem[],
+  patch: SteeringPatchResult,
+): StructuredMinutesItem[] {
+  const deleted = new Set(patch.deletedIds);
+  const patchedById = new Map(patch.items.map((i) => [i.id, i]));
+  const seen = new Set<string>();
+
+  const next: StructuredMinutesItem[] = [];
+  for (const cur of latestItems) {
+    if (deleted.has(cur.id)) continue;
+    seen.add(cur.id);
+    const updated = patchedById.get(cur.id);
+    next.push(updated ?? cur);
+  }
+  for (const item of patch.items) {
+    if (!seen.has(item.id) && !deleted.has(item.id)) {
+      next.push(item);
+    }
+  }
+  return next;
 }
 
 const DECISION_CUE = /(확정|보류|동결|취소|연기|합의|승인|반대|결론|금지|안\s*받|중단|폐기)/;
@@ -373,6 +402,7 @@ export function tryLocalTypoPatch(
     return {
       items: nextItems,
       newGlossaryRules: [{ wrong, right }],
+      deletedIds: [],
       mermaid: currentMermaid,
       reply: `✓ 즉시 수정(0ms): "${wrong} → ${right}" (● 확정 + 용어집 등록)`,
       affectedItemIds: affected,
@@ -417,6 +447,7 @@ export function tryLocalTypoPatch(
   if (affected.length === 0) return null;
   return {
     items: nextItems,
+    deletedIds: [],
     newGlossaryRules: [{ wrong: best.span, right }],
     mermaid: currentMermaid,
     reply: `✓ 즉시 자동 매칭(0ms): "${best.span} → ${right}" (● 확정 + 용어집 등록)`,
@@ -600,6 +631,7 @@ export async function applySteeringChatInstruction(params: {
 
           return {
             items: nextItems,
+            deletedIds: Array.from(deleteSet),
             newGlossaryRules,
             mermaid:
               typeof parsed.mermaid === 'string' && parsed.mermaid.trim()
@@ -638,6 +670,7 @@ export async function applySteeringChatInstruction(params: {
   };
   return {
     items: [...params.currentItems, added],
+    deletedIds: [],
     newGlossaryRules: [],
     mermaid: params.currentMermaid,
     reply: `✓ ${kind === 'decision' ? '결정' : kind === 'action' ? '할 일' : '핵심 요점'}으로 확정 반영 (●)`,

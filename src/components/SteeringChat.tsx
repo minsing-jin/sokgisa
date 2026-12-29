@@ -6,6 +6,7 @@ interface SteeringChatProps {
   open: boolean;
   messages: SteeringMessage[];
   isBusy: boolean;
+  pendingCount?: number;
   canUndo: boolean;
   onSend: (instruction: string) => void;
   onUndo: () => void;
@@ -15,6 +16,7 @@ export function SteeringChat({
   open,
   messages,
   isBusy,
+  pendingCount = 0,
   canUndo,
   onSend,
   onUndo,
@@ -26,17 +28,16 @@ export function SteeringChat({
   useEffect(() => {
     const el = listRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, isBusy]);
+  }, [messages.length, isBusy, pendingCount]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = text.trim();
-    if (!clean || isBusy) return;
+    if (!clean) return;
     setText('');
     onSend(clean);
     inputRef.current?.focus();
   };
-
   return (
     <aside
       className={`steer-pane${open ? ' open' : ''}`}
@@ -57,7 +58,7 @@ export function SteeringChat({
             <p>AI가 실시간으로 회의록을 정리하고 오타를 검수합니다.</p>
             <p>틀리거나 놓친 부분만 편하게 지시해 주세요.</p>
             <ul>
-              <li>"방금 맞으셨어요 아니고 마주쳤어요야"</li>
+              <li>"높은 분을 마주쳤어요야" (오타 원문 생략 가능)</li>
               <li>"멀리서 김팀장이 예산 2억 보류 반대했어"</li>
               <li>"이건 확정 아니고 보류로 바꿔줘"</li>
               <li>"지금 논의한 구조 mermaid로 정리해줘"</li>
@@ -75,7 +76,9 @@ export function SteeringChat({
         {isBusy && (
           <div className="steer-msg agent">
             <span className="steer-ts mono">…</span>
-            <div className="steer-bubble busy">반영 중</div>
+            <div className="steer-bubble busy">
+              {pendingCount > 0 ? `반영 중 · 대기 ${pendingCount}건` : '반영 중'}
+            </div>
           </div>
         )}
       </div>
@@ -85,12 +88,17 @@ export function SteeringChat({
           ref={inputRef}
           className="steer-inp"
           value={text}
-          placeholder="예: 방금 건 보류로 바꿔줘 / 못 들은 발언 추가…"
+          placeholder="예: 높은 분을 마주쳤어요야 / 못 들은 발언 추가…"
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) {
+              e.stopPropagation();
+            }
+          }}
         />
-        <button type="submit" className="steer-send" disabled={!text.trim() || isBusy}>
+        <button type="submit" className="steer-send" disabled={!text.trim()}>
           ↵
         </button>
       </form>
