@@ -71,7 +71,8 @@ export async function analyzeBlockWithLlmCompanion(params: {
 }): Promise<LiveCompanionAnalysis | null> {
   if (params.block.provenance === 'human') return null;
 
-  const { endpoint, headers, model } = resolveLlmEndpoint(params.settings, params.proxy);
+  const llm = resolveLlmEndpoint(params.settings, params.proxy);
+  const { endpoint, headers } = llm;
   if (!endpoint) return null;
 
   const speakerMap = new Map(params.speakers.map((s) => [s.id, s.name]));
@@ -86,12 +87,9 @@ export async function analyzeBlockWithLlmCompanion(params: {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model,
+      body: llmJsonRequestBody(llm, {
         temperature: 0.1,
         max_tokens: 320,
-        reasoning: { effort: 'none' },
-        response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
@@ -132,7 +130,7 @@ export async function analyzeBlockWithLlmCompanion(params: {
     const content = json.choices?.[0]?.message?.content;
     if (!content) return null;
 
-    const parsed = JSON.parse(content) as Partial<LiveCompanionAnalysis>;
+    const parsed = parseLlmJson<Partial<LiveCompanionAnalysis>>(content);
     const anomaly =
       parsed.anomaly &&
       typeof parsed.anomaly.wrongSpan === 'string' &&
@@ -186,14 +184,21 @@ export function buildFocusQuestionFromAnomaly(
   };
 }
 
-export function resolveLlmEndpoint(
-  settings: AppSettings,
-  proxy: ServerProxyCapabilities,
-): {
+export interface LlmEndpoint {
   endpoint: string | null;
   headers: Record<string, string>;
   model: string;
-} {
+  /** OpenRouter accepts `reasoning`/`provider`/`response_format`; plain OpenAI-compatible gateways may reject them. */
+  openRouterExtras: boolean;
+}
+
+/** Default model when the server proxy fronts an OpenAI-compatible gateway. */
+export const MYPROXY_DEFAULT_MODEL = 'claude-sonnet-4.5';
+
+export function resolveLlmEndpoint(
+  settings: AppSettings,
+  proxy: ServerProxyCapabilities,
+): LlmEndpoint {
   if (settings.openrouterApiKey.trim()) {
     return {
       endpoint: 'https://openrouter.ai/api/v1/chat/completions',
@@ -202,6 +207,7 @@ export function resolveLlmEndpoint(
         Authorization: `Bearer ${settings.openrouterApiKey.trim()}`,
       },
       model: settings.llmModel.trim() || 'google/gemini-3.1-flash-lite',
+      openRouterExtras: true,
     };
   }
   if (settings.openaiApiKey.trim()) {
@@ -213,6 +219,15 @@ export function resolveLlmEndpoint(
         Authorization: `Bearer ${settings.openaiApiKey.trim()}`,
       },
       model: settings.llmModel.includes('/') ? 'gpt-4o-mini' : settings.llmModel.trim() || 'gpt-4o-mini',
+      openRouterExtras: false,
+    };
+  }
+  if (proxy.hasMyProxy) {
+    return {
+      endpoint: '/api/llm/chat',
+      headers: { 'Content-Type': 'application/json' },
+      model: MYPROXY_DEFAULT_MODEL,
+      openRouterExtras: false,
     };
   }
   if (proxy.hasOpenRouter || proxy.hasOpenAi) {
@@ -220,7 +235,39 @@ export function resolveLlmEndpoint(
       endpoint: '/api/llm/chat',
       headers: { 'Content-Type': 'application/json' },
       model: proxy.hasOpenRouter ? 'google/gemini-3.1-flash-lite' : 'gpt-4o-mini',
+      openRouterExtras: proxy.hasOpenRouter,
     };
   }
-  return { endpoint: null, headers: {}, model: '' };
+  return { endpoint: null, headers: {}, model: '', openRouterExtras: false };
+}
+
+/**
+ * Chat-completions body for a JSON-returning call. OpenRouter-only knobs are
+ * attached only when the endpoint accepts them.
+ */
+export function llmJsonRequestBody(
+  llm: Pick<LlmEndpoint, 'model' | 'openRouterExtras'>,
+  body: { temperature: number; max_tokens?: number; messages: Array<{ role: string; content: string }> },
+): string {
+  return JSON.stringify({
+    model: llm.model,
+    ...body,
+    ...(llm.openRouterExtras
+      ? { reasoning: { effort: 'none' }, provider: { sort: 'latency' }, response_format: { type: 'json_object' } }
+      : {}),
+  });
+}
+
+/** Parses model JSON output, tolerating ```json fences and prose around the object. */
+export function parseLlmJson<T>(content: string): T {
+  const trimmed = content.trim();
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    const unfenced = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
+    const start = unfenced.indexOf('{');
+    const end = unfenced.lastIndexOf('}');
+    if (start === -1 || end <= start) throw new SyntaxError('No JSON object in LLM output');
+    return JSON.parse(unfenced.slice(start, end + 1)) as T;
+  }
 }

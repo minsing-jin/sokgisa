@@ -1,5 +1,5 @@
 import { buildFinalMinutesDocument } from '../engine/livingMinutes';
-import { resolveLlmEndpoint } from '../engine/minutesRefiner';
+import { llmJsonRequestBody, parseLlmJson, resolveLlmEndpoint } from '../engine/minutesRefiner';
 import type { ServerProxyCapabilities } from './sttRouter';
 import type {
   AppSettings,
@@ -29,7 +29,8 @@ export async function finalizeMinutesWithOptionalLlm(params: {
   proxy: ServerProxyCapabilities;
 }): Promise<{ doc: MinutesDocument; enhancedByLlm: boolean }> {
   const baseDoc = buildFinalMinutesDocument(params);
-  const { endpoint, headers, model } = resolveLlmEndpoint(params.settings, params.proxy);
+  const llm = resolveLlmEndpoint(params.settings, params.proxy);
+  const { endpoint, headers } = llm;
   if (!endpoint || baseDoc.blocks.length === 0) {
     return { doc: baseDoc, enhancedByLlm: false };
   }
@@ -57,10 +58,8 @@ export async function finalizeMinutesWithOptionalLlm(params: {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model,
+      body: llmJsonRequestBody(llm, {
         temperature: 0.1,
-        response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
@@ -82,7 +81,7 @@ export async function finalizeMinutesWithOptionalLlm(params: {
     const content = json.choices?.[0]?.message?.content;
     if (!content) return { doc: baseDoc, enhancedByLlm: false };
 
-    const parsed = JSON.parse(content) as { polished?: Record<string, string> };
+    const parsed = parseLlmJson<{ polished?: Record<string, string> }>(content);
     const polished = parsed.polished ?? {};
 
     const mergedBlocks = baseDoc.blocks.map((b) => {

@@ -15,6 +15,8 @@ export interface ServerProxyCapabilities {
   hasAssemblyAi: boolean;
   hasOpenAi: boolean;
   hasOpenRouter: boolean;
+  /** Server routes /api/llm/chat through an OpenAI-compatible gateway (myproxy). */
+  hasMyProxy?: boolean;
 }
 
 /**

@@ -64,6 +64,7 @@ export function LiveMinutesView({
   onToggleAutoDiagram,
 }: LiveMinutesViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [tailCollapsed, setTailCollapsed] = useState(false);
   const flashSet = new Set(flashedIds);
 
   const decisions = items.filter((i) => i.kind === 'decision');
@@ -225,34 +226,48 @@ export function LiveMinutesView({
 
         {errorMessage && <p className="err-inline">{errorMessage}</p>}
 
-        {/* Live Transcription Bar: docked to the bottom of the canvas while speech streams in */}
+        {/* Live Transcription Bar: docked to the bottom; collapses to a one-line chip */}
         {(isRecording || interimText) && (
-          <div className="m-tail">
+          <div className={`m-tail${tailCollapsed ? ' collapsed' : ''}`}>
             <div className="m-tail-head">
               <span className="m-tail-badge">
                 <i className="live-pulse" aria-hidden="true" />
                 LIVE STT
               </span>
               {activeSpeakerName && <span className="m-tail-speaker">{activeSpeakerName}</span>}
+              {tailCollapsed && interimWords.length > 0 && (
+                <span className="m-tail-peek">{interimWords.slice(-6).join(' ')}</span>
+              )}
               <span className="m-tail-time mono">{formatTime(elapsedSec)}</span>
+              <button
+                type="button"
+                className="m-tail-toggle"
+                aria-expanded={!tailCollapsed}
+                onClick={() => setTailCollapsed((v) => !v)}
+                title={tailCollapsed ? '실시간 전사 펼치기' : '실시간 전사 접기'}
+              >
+                {tailCollapsed ? '펼치기' : '접기'}
+              </button>
             </div>
-            <div className={`m-tail-text${interimWords.length > 0 ? '' : ' idle'}`}>
-              <p>
-                {/* Index keys: only newly heard words mount, so only they animate in */}
-                {interimWords.length > 0
-                  ? interimWords.map((word, i) => (
-                      <span key={i}>
-                        <span
-                          className={`stt-word${i === interimWords.length - 1 ? ' fresh' : ''}`}
-                        >
-                          {word}
-                        </span>{' '}
-                      </span>
-                    ))
-                  : '음성을 실시간으로 받아적고 있습니다…'}
-                <span className="tail-caret" aria-hidden="true" />
-              </p>
-            </div>
+            {!tailCollapsed && (
+              <div className={`m-tail-text${interimWords.length > 0 ? '' : ' idle'}`}>
+                <p>
+                  {/* Index keys: only newly heard words mount, so only they animate in */}
+                  {interimWords.length > 0
+                    ? interimWords.map((word, i) => (
+                        <span key={i}>
+                          <span
+                            className={`stt-word${i === interimWords.length - 1 ? ' fresh' : ''}`}
+                          >
+                            {word}
+                          </span>{' '}
+                        </span>
+                      ))
+                    : '음성을 실시간으로 받아적고 있습니다…'}
+                  <span className="tail-caret" aria-hidden="true" />
+                </p>
+              </div>
+            )}
           </div>
         )}
       </div>

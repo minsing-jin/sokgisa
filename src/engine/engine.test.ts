@@ -19,7 +19,13 @@ import {
   ingestUtteranceIntoBlocks,
   reassignSpeakerCluster,
 } from './livingMinutes';
-import { buildFocusQuestionFromAnomaly, refineSpokenKoreanOffline } from './minutesRefiner';
+import {
+  buildFocusQuestionFromAnomaly,
+  llmJsonRequestBody,
+  parseLlmJson,
+  refineSpokenKoreanOffline,
+  resolveLlmEndpoint,
+} from './minutesRefiner';
 import { buildRankedWrapUpQueue } from './verifyGate';
 import { resolveSttRoute } from '../services/sttRouter';
 import { DEFAULT_SETTINGS } from '../services/storage';
@@ -294,6 +300,8 @@ describe('v4 Agentic Live Minutes & Real-Time Steering Chat', () => {
     });
     expect(items).toHaveLength(1);
     expect(items[0].agenda).toBe('추가 질의');
+    // Testimony ("인사를 안 받으셨고") is a discussion point, not a meeting decision
+    expect(items[0].kind).toBe('point');
 
     const patch = await applySteeringChatInstruction({
       instruction: '방금 맞으셨어요 아니고 마주쳤어요야',
@@ -378,6 +386,32 @@ describe('v4 Agentic Live Minutes & Real-Time Steering Chat', () => {
     expect(merged.find((i) => i.id === 'mi-1')?.provenance).toBe('human');
     expect(merged.some((i) => i.id === 'mi-human-new')).toBe(true);
     expect(merged.some((i) => i.id === 'mi-ai-new')).toBe(true);
+  });
+
+  it('applies a proofread to an AI draft even if the offline synthesizer grew it meanwhile', () => {
+    const draft = {
+      id: 'mi-1',
+      agenda: '증언',
+      kind: 'point' as const,
+      summary: '어떤 높은 볼에 많이 맞으셨어요. 한 몇 번 정도?',
+      speakers: ['하니'],
+      timestampSec: 28,
+      rawEvidence: '[00:28] 하니: 어떤 높은 볼에 많이 맞으셨어요.\n[00:31] 하니: 한 몇 번 정도?',
+      provenance: 'ai' as const,
+      updatedAtMs: 2000,
+    };
+    const proofread = {
+      ...draft,
+      summary: '어떤 높은 분을 많이 마주쳤다고 증언',
+      rawEvidence: '[00:28] 하니: 어떤 높은 볼에 많이 맞으셨어요.',
+      provenance: 'verified' as const,
+      proofreadNote: '맞으셨어요 → 마주쳤어요',
+      updatedAtMs: 2500,
+    };
+    const merged = mergeBackgroundAgentItems([draft], [proofread], 1000);
+    expect(merged[0].summary).toBe('어떤 높은 분을 많이 마주쳤다고 증언');
+    expect(merged[0].provenance).toBe('verified');
+    expect(merged[0].rawEvidence).toContain('한 몇 번 정도?');
   });
 
   it('infers and corrects a misheard phrase when user supplies ONLY the corrected text', async () => {
@@ -504,7 +538,7 @@ describe('Live demo regressions: fragments, duplicates, renames, pinned steering
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it('skips pure fillers and merges short same-speaker turns, even into a long proofread bullet', () => {
+  it('skips pure fillers and merges short same-speaker turns into AI drafts only', () => {
     const synth = (currentItems: StructuredMinutesItem[], newUtterances: TranscriptUtterance[]) =>
       synthesizeMinutesOffline({
         currentItems,
@@ -528,10 +562,13 @@ describe('Live demo regressions: fragments, duplicates, renames, pinned steering
     const long = makeItem('mi-long', 20, '참고인은 당시 상황을 순서대로 설명함. '.repeat(6).trim(), {
       provenance: 'verified',
     });
+    // A proofread bullet is final: new speech starts a fresh draft instead of reverting it to 'ai'
     const extended = synth([long], [makeUtt('u6', 30, '그 사건만 아니었고.')]);
-    expect(extended).toHaveLength(1);
-    expect(extended[0].provenance).toBe('ai');
-    expect(synth([long], [makeUtt('u7', 60, '그 사건만 아니었고.')])).toHaveLength(2);
+    expect(extended).toHaveLength(2);
+    expect(extended[0].provenance).toBe('verified');
+    const draft = { ...long, provenance: 'ai' as const, summary: '참고인은 당시 상황을 설명함.' };
+    expect(synth([draft], [makeUtt('u7', 30, '그 사건만 아니었고.')])).toHaveLength(1);
+    expect(synth([draft], [makeUtt('u7', 60, '그 사건만 아니었고.')])).toHaveLength(2);
     expect(synth([{ ...long, provenance: 'human' }], [makeUtt('u8', 30, '그 사건만 아니었고.')])).toHaveLength(2);
   });
 
@@ -678,5 +715,173 @@ describe('Live demo regressions: fragments, duplicates, renames, pinned steering
     });
     expect(items).toHaveLength(2);
     expect(items.map((i) => i.speakers)).toEqual([['화자 1'], ['화자 2']]);
+  });
+});
+
+describe('LLM gateway compatibility (myproxy)', () => {
+  it('routes through the server proxy without OpenRouter-only fields when myproxy is available', () => {
+    const llm = resolveLlmEndpoint(DEFAULT_SETTINGS, {
+      hasAssemblyAi: false,
+      hasOpenAi: true,
+      hasOpenRouter: true,
+      hasMyProxy: true,
+    });
+    expect(llm.endpoint).toBe('/api/llm/chat');
+    const body = JSON.parse(llmJsonRequestBody(llm, { temperature: 0, messages: [] }));
+    expect(body).not.toHaveProperty('response_format');
+    expect(body).not.toHaveProperty('reasoning');
+    expect(body).not.toHaveProperty('provider');
+  });
+
+  it('parses fenced or prose-wrapped JSON from gateway models', () => {
+    expect(parseLlmJson<{ a: number }>('```json\n{"a": 1}\n```').a).toBe(1);
+    expect(parseLlmJson<{ a: number }>('Here you go:\n{"a": 2}\nThanks').a).toBe(2);
+    expect(() => parseLlmJson('no json here')).toThrow();
+  });
+
+  it('never pastes an LLM-only command into the minutes when no LLM is reachable', async () => {
+    const items = [
+      {
+        id: 'mi-1',
+        agenda: '추가 질의',
+        kind: 'point' as const,
+        summary: '참고인이 라이브 방송에서 밝힌 내용을 확인함',
+        speakers: ['화자 1'],
+        timestampSec: 10,
+        rawEvidence: '...',
+        provenance: 'ai' as const,
+        updatedAtMs: 1,
+      },
+    ];
+    const patch = await applySteeringChatInstruction({
+      instruction: '지금까지 논의된 핵심 흐름을 Mermaid 구조도로 그려줘',
+      currentItems: items,
+      recentUtterances: [],
+      currentAgenda: '추가 질의',
+      elapsedSec: 30,
+      speakers: SPEAKERS,
+      glossary: [],
+      settings: DEFAULT_SETTINGS,
+      proxy: { hasAssemblyAi: false, hasOpenAi: false, hasOpenRouter: false },
+    });
+    expect(patch.items).toEqual(items);
+    expect(patch.affectedItemIds).toEqual([]);
+    expect(patch.reply).toContain('LLM');
+  });
+
+  it('refuses an LLM implicit correction that replaces a phonetically unrelated span', async () => {
+    const items = [
+      {
+        id: 'mi-1',
+        agenda: '추가 질의',
+        kind: 'point' as const,
+        summary: '아까 그 내용이 그 내용입니까?',
+        speakers: ['국회의원'],
+        timestampSec: 15,
+        rawEvidence: '...',
+        provenance: 'ai' as const,
+        updatedAtMs: 1,
+      },
+    ];
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                upsertItems: [{ id: 'mi-1', kind: 'point', summary: '아까 그 높은 분을 마주쳤어요야 그 내용입니까?' }],
+                glossaryFixes: [{ wrong: '내용이', right: '높은 분을 마주쳤어요야' }],
+                reply: "✓'내용이' → '높은 분을 마주쳤어요야' 수정 완료",
+              }),
+            },
+          },
+        ],
+      }),
+    }));
+    const patch = await applySteeringChatInstruction({
+      instruction: '높은 분을 마주쳤어요야',
+      currentItems: items,
+      recentUtterances: [],
+      currentAgenda: '추가 질의',
+      elapsedSec: 30,
+      speakers: SPEAKERS,
+      glossary: [],
+      settings: DEFAULT_SETTINGS,
+      proxy: { hasAssemblyAi: false, hasOpenAi: false, hasOpenRouter: false, hasMyProxy: true },
+    });
+    expect(patch.items[0].summary).toBe('아까 그 내용이 그 내용입니까?');
+    expect(patch.newGlossaryRules).toEqual([]);
+    expect(patch.reply).toContain('찾지 못했습니다');
+  });
+
+  it('applies only the sound-alike pair of a bare correction, never the model rewrite', async () => {
+    const testimony = '그 사건만 아니었고, 어떤 높은 볼에 많이 맞으셨어요. 한 몇 번 정도?';
+    const items = [
+      {
+        id: 'mi-1',
+        agenda: '증언',
+        kind: 'point' as const,
+        summary: testimony,
+        speakers: ['하니'],
+        timestampSec: 28,
+        rawEvidence: '...',
+        provenance: 'ai' as const,
+        updatedAtMs: 1,
+      },
+    ];
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                upsertItems: [{ id: 'mi-1', kind: 'decision', summary: '하니가 높은 분을 마주쳤다고 높은 분을 마주쳤다고 증언' }],
+                glossaryFixes: [{ wrong: '높은 볼에 많이 맞으셨어요', right: '높은 분을 마주쳤어요' }],
+              }),
+            },
+          },
+        ],
+      }),
+    }));
+    const patch = await applySteeringChatInstruction({
+      instruction: '높은 분을 마주쳤어요야',
+      currentItems: items,
+      recentUtterances: [],
+      currentAgenda: '증언',
+      elapsedSec: 40,
+      speakers: SPEAKERS,
+      glossary: [],
+      settings: DEFAULT_SETTINGS,
+      proxy: { hasAssemblyAi: false, hasOpenAi: false, hasOpenRouter: false, hasMyProxy: true },
+    });
+    expect(patch.items[0].summary).toBe('그 사건만 아니었고, 어떤 높은 분을 마주쳤어요. 한 몇 번 정도?');
+    expect(patch.items[0].kind).toBe('point');
+    expect(patch.items[0].provenance).toBe('human');
+  });
+
+  it('starts a fresh draft instead of appending raw speech onto a proofread bullet', () => {
+    const verified = {
+      id: 'mi-1',
+      agenda: '증언',
+      kind: 'point' as const,
+      summary: '데뷔 초반부터 높은 분을 여러 번 마주쳤다고 증언',
+      speakers: ['화자 1'],
+      timestampSec: 28,
+      rawEvidence: '...',
+      provenance: 'verified' as const,
+      proofreadNote: '맞으셨어요 → 마주쳤어요',
+      updatedAtMs: 1,
+    };
+    const items = synthesizeMinutesOffline({
+      currentItems: [verified],
+      newUtterances: [makeUtt('u2', 33, '한 몇 번 정도?', 0.9, 'sp-1')],
+      currentAgenda: '증언',
+      speakers: SPEAKERS,
+      glossary: [],
+    });
+    expect(items).toHaveLength(2);
+    expect(items[0]).toEqual(verified);
   });
 });

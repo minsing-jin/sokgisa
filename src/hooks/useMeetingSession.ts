@@ -7,6 +7,7 @@ import {
   resolveSpeakerByLabel,
   runProofreaderAndSynthesizerAgent,
   synthesizeMinutesOffline,
+  tryLocalTypoPatch,
 } from '../engine/agenticMinutes';
 import { parseComposerInput, type ParsedCommand } from '../engine/composerParser';
 import {
@@ -182,6 +183,7 @@ export function useMeetingSession() {
             hasAssemblyAi: Boolean(data.hasAssemblyAi),
             hasOpenAi: Boolean(data.hasOpenAi),
             hasOpenRouter: Boolean(data.hasOpenRouter),
+            hasMyProxy: Boolean(data.hasMyProxy),
           });
         }
       })
@@ -242,6 +244,57 @@ export function useMeetingSession() {
     proofreadAbortRef.current = null;
     setIsSyncingAgent(false);
   }, []);
+
+  // Single-flight: new speech never aborts a running pass (slow LLMs would never finish);
+  // turns that arrive meanwhile wait in pendingSynthRef and run right after it completes.
+  const runProofreaderRef = useRef<() => void>(() => {});
+  runProofreaderRef.current = () => {
+    if (proofreadAbortRef.current) return;
+    const batch = pendingSynthRef.current.splice(0, pendingSynthRef.current.length);
+    if (batch.length === 0) return;
+    const startedEpoch = steeringEpochRef.current;
+    const startedAtMs = Date.now();
+    const controller = new AbortController();
+    proofreadAbortRef.current = controller;
+    setIsSyncingAgent(true);
+    void runProofreaderAndSynthesizerAgent({
+      currentItems: structuredItemsRef.current,
+      recentUtterances: batch,
+      currentAgenda: agendaRef.current,
+      speakers: speakersRef.current,
+      glossary: glossaryRef.current,
+      settings,
+      proxy: proxyRef.current,
+      signal: controller.signal,
+      includeDiagram: autoDiagramRef.current,
+      currentMermaid: mermaidRef.current,
+    }).then((res) => {
+      if (proofreadAbortRef.current !== controller) return; // invalidated by a human edit
+      proofreadAbortRef.current = null;
+      setIsSyncingAgent(false);
+      if (res && startedEpoch === steeringEpochRef.current) {
+        setStructuredItems((latest) => mergeBackgroundAgentItems(latest, res.items, startedAtMs));
+        if (res.mermaid && autoDiagramRef.current) {
+          mermaidRef.current = res.mermaid;
+          setMermaid(res.mermaid);
+        }
+        if (res.newGlossaryRules.length > 0) {
+          let curGlossary = glossaryRef.current;
+          let curUtts = utterancesRef.current;
+          for (const rule of res.newGlossaryRules) {
+            const appliedRule = addOrUpdateGlossaryRule(curGlossary, curUtts, rule.wrong, rule.right);
+            curGlossary = appliedRule.glossary;
+            curUtts = appliedRule.utterances;
+          }
+          setGlossary(curGlossary);
+          saveGlossary(curGlossary);
+          setUtterances(curUtts);
+          sttRef.current?.updateContextTerms(curGlossary.map((g) => g.right));
+        }
+      }
+      if (pendingSynthRef.current.length > 0) runProofreaderRef.current();
+    });
+  };
 
   const undoLastEdit = useCallback(() => {
     if (!undoToast) return;
@@ -505,51 +558,7 @@ export function useMeetingSession() {
           );
 
           if (synthTimerRef.current !== null) window.clearTimeout(synthTimerRef.current);
-          synthTimerRef.current = window.setTimeout(() => {
-            const batch = pendingSynthRef.current.splice(0, pendingSynthRef.current.length);
-            if (batch.length === 0) return;
-            const startedEpoch = steeringEpochRef.current;
-            const startedAtMs = Date.now();
-            proofreadAbortRef.current?.abort();
-            const controller = new AbortController();
-            proofreadAbortRef.current = controller;
-            setIsSyncingAgent(true);
-            void runProofreaderAndSynthesizerAgent({
-              currentItems: structuredItemsRef.current,
-              recentUtterances: batch,
-              currentAgenda: agendaRef.current,
-              speakers: speakersRef.current,
-              glossary: glossaryRef.current,
-              settings,
-              proxy: proxyRef.current,
-              signal: controller.signal,
-              includeDiagram: autoDiagramRef.current,
-              currentMermaid: mermaidRef.current,
-            }).then((res) => {
-              if (proofreadAbortRef.current === controller) setIsSyncingAgent(false);
-              if (!res || startedEpoch !== steeringEpochRef.current) return;
-              setStructuredItems((latest) =>
-                mergeBackgroundAgentItems(latest, res.items, startedAtMs),
-              );
-              if (res.mermaid && autoDiagramRef.current) {
-                mermaidRef.current = res.mermaid;
-                setMermaid(res.mermaid);
-              }
-              if (res.newGlossaryRules.length > 0) {
-                let curGlossary = glossaryRef.current;
-                let curUtts = utterancesRef.current;
-                for (const rule of res.newGlossaryRules) {
-                  const appliedRule = addOrUpdateGlossaryRule(curGlossary, curUtts, rule.wrong, rule.right);
-                  curGlossary = appliedRule.glossary;
-                  curUtts = appliedRule.utterances;
-                }
-                setGlossary(curGlossary);
-                saveGlossary(curGlossary);
-                setUtterances(curUtts);
-                sttRef.current?.updateContextTerms(curGlossary.map((g) => g.right));
-              }
-            });
-          }, 700);
+          synthTimerRef.current = window.setTimeout(() => runProofreaderRef.current(), 700);
 
           setBlocks((prevBlocks) => {
             const { blocks: nextBlocks, newLedgerItems, settledBlocks } = ingestUtteranceIntoBlocks({
@@ -1218,6 +1227,11 @@ export function useMeetingSession() {
 
         // A Proofreader run started while the Steering call was in flight predates this patch
         invalidateProofreader();
+        // The phrase may have been still in the live bar when the user typed it: retry on fresh bullets
+        if (patch.affectedItemIds.length === 0 && patch.reply.startsWith('⚠')) {
+          const retry = tryLocalTypoPatch(job.text, structuredItemsRef.current, mermaidRef.current, Date.now(), 0.5);
+          if (retry) Object.assign(patch, retry);
+        }
         structuredItemsRef.current = mergeSteeringPatch(structuredItemsRef.current, patch);
         setStructuredItems((latest) => mergeSteeringPatch(latest, patch));
         if (patch.speakerRenames) {

@@ -443,6 +443,7 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--subtle); marg
   border-radius: var(--r-md) var(--r-md) 0 0;
 }
 .agentic-head {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--s-3);
@@ -462,10 +463,12 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--subtle); marg
 }
 .agentic-title:focus-visible { outline: none; }
 .agentic-sync {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
   padding: 3px 10px;
   border-radius: var(--r-pill);
   background: var(--accent-soft);
@@ -606,6 +609,26 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--subtle); marg
   color: var(--ink);
 }
 .m-tail-time { margin-left: auto; font-size: var(--fs-meta); color: var(--subtle); }
+.m-tail-toggle {
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-meta);
+  line-height: 20px;
+  color: var(--subtle);
+}
+.m-tail-toggle:hover { color: var(--accent); background: var(--accent-tint); }
+.m-tail-peek {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--fs-meta);
+  color: var(--muted);
+}
+.m-tail.collapsed { padding-bottom: var(--s-2); }
+.m-tail.collapsed .m-tail-head { margin-bottom: 0; }
+.m-tail.collapsed .m-tail-time { margin-left: 0; }
 /* Fixed two-line window: long speech scrolls up inside it, so the bar never changes height */
 .m-tail-text {
   display: flex;

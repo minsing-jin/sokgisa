@@ -9,7 +9,12 @@ import type {
 import { formatTime } from '../types/meeting';
 import type { ServerProxyCapabilities } from '../services/sttRouter';
 import { applyGlossaryToText } from './glossary';
-import { refineSpokenKoreanOffline, resolveLlmEndpoint } from './minutesRefiner';
+import {
+  llmJsonRequestBody,
+  parseLlmJson,
+  refineSpokenKoreanOffline,
+  resolveLlmEndpoint,
+} from './minutesRefiner';
 
 export interface AgenticSyncResult {
   items: StructuredMinutesItem[];
@@ -60,7 +65,7 @@ export function mergeSteeringPatch(
   return next;
 }
 
-const DECISION_CUE = /(확정|보류|동결|취소|연기|합의|승인|반대|결론|금지|안\s*받|중단|폐기)/;
+const DECISION_CUE = /(확정|보류|동결|취소|연기|합의|승인|반대|결론|금지|중단|폐기)/;
 const ACTION_CUE = /(까지\s*(?:공유|전달|작성|점검|확인|제출|배포)|담당|할\s*일|액션|준비하기로)/;
 
 const MERGE_WINDOW_SEC = 18;
@@ -290,13 +295,13 @@ export function synthesizeMinutesOffline(params: {
     const canMerge =
       last &&
       sameSpeaker &&
-      last.provenance !== 'human' &&
+      last.provenance === 'ai' && // proofread or human bullets are final; new speech starts a fresh draft
       last.agenda === currentAgenda &&
       last.kind === kind &&
       u.timestampSec - last.timestampSec <= MERGE_WINDOW_SEC &&
       (last.summary.length < SHORT_TURN_CHARS ||
         cleaned.length < SHORT_TURN_CHARS ||
-        (last.provenance === 'ai' && last.summary.length + cleaned.length <= 130));
+        last.summary.length + cleaned.length <= 130);
 
     if (canMerge && last) {
       const mergedSpeakers = last.speakers.includes(spName)
@@ -347,7 +352,8 @@ export async function runProofreaderAndSynthesizerAgent(params: {
   includeDiagram?: boolean;
   currentMermaid?: string;
 }): Promise<AgenticSyncResult | null> {
-  const { endpoint, headers, model } = resolveLlmEndpoint(params.settings, params.proxy);
+  const llm = resolveLlmEndpoint(params.settings, params.proxy);
+  const { endpoint, headers } = llm;
   if (!endpoint || params.recentUtterances.every((u) => isFillerTurn(u.rawText))) return null;
   const wantsDiagram = Boolean(params.includeDiagram) && params.currentItems.length >= 3;
 
@@ -386,13 +392,9 @@ export async function runProofreaderAndSynthesizerAgent(params: {
       method: 'POST',
       headers,
       signal: params.signal,
-      body: JSON.stringify({
-        model,
+      body: llmJsonRequestBody(llm, {
         temperature: 0,
         max_tokens: wantsDiagram ? 700 : 360,
-        reasoning: { effort: 'none' },
-        provider: { sort: 'latency' },
-        response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
@@ -400,7 +402,8 @@ export async function runProofreaderAndSynthesizerAgent(params: {
               'You are a real-time multilingual Proofreader & Meeting Minutes Agent.',
               'Your two jobs run continuously behind live STT:',
               '1) PROOFREAD: Quietly fix obvious ASR phonetic typos & meaning inversions from context (e.g. broken Korean/English jargon or phonetic slips) and report them in glossaryFixes.',
-              '2) SYNTHESIZE: Compress the NEW_TURNS into at most 1-3 crisp, executive meeting-minutes bullets (in the SAME language as the meeting). Never output filler chatter or vague meta-commentary such as "additional questioning in progress".',
+              '2) SYNTHESIZE: Compress the NEW_TURNS into at most 1-3 crisp, executive meeting-minutes bullets (in the SAME language as the meeting). Write the content itself as a statement ("참고인: 데뷔 초반부터 높은 분을 여러 번 마주쳤으나 인사를 받지 못함"), never narration about the conversation ("화자 2가 질문 시작", "발언을 이어감", "동의하며 확인함"). Use ROSTER names, never generic labels like "화자 1" when a name exists. Never output filler or meta-commentary such as "additional questioning in progress".',
+              'proofreadNote is ONLY for an ASR word fix in "wrong → right" form; do not use it for speaker or style changes.',
               'MERGE FIRST: RECENT_AI_ITEMS usually already contains rough drafts of these same NEW_TURNS. When a turn continues, repeats, or completes the topic of a RECENT_AI_ITEMS entry, return that entry with its EXISTING "id" and one consolidated summary. Use an empty id ONLY for a genuinely new topic.',
               'NEVER emit two items with the same or near-identical summary, and NEVER restate an existing item as a new one. If the turns add nothing, return an empty upsertItems array.',
               'Use CURRENT_AGENDA verbatim as "agenda" for new items.',
@@ -445,7 +448,7 @@ export async function runProofreaderAndSynthesizerAgent(params: {
     const content = json.choices?.[0]?.message?.content;
     if (!content) return null;
 
-    const parsed = JSON.parse(content) as {
+    const parsed = parseLlmJson<{
       upsertItems?: Array<{
         id?: string;
         agenda?: string;
@@ -458,7 +461,7 @@ export async function runProofreaderAndSynthesizerAgent(params: {
       glossaryFixes?: Array<{ wrong?: string; right?: string }>;
       agentNote?: string;
       mermaid?: string | null;
-    };
+    }>(content);
 
     const nowMs = Date.now();
     const nextItems = [...params.currentItems];
@@ -552,10 +555,13 @@ export function mergeBackgroundAgentItems(
     seenIds.add(cur.id);
     const prop = proposedById.get(cur.id);
     if (!prop) return cur;
-    if (cur.provenance === 'human' || cur.updatedAtMs > agentStartedAtMs) {
+    // Only human ink is protected. Offline drafts keep growing with every turn, so a
+    // timestamp check would discard every proofread; turns appended meanwhile are still
+    // pending and get folded in by the next pass.
+    if (cur.provenance === 'human' || (cur.provenance === 'verified' && cur.updatedAtMs > agentStartedAtMs)) {
       return cur;
     }
-    return prop;
+    return { ...prop, rawEvidence: mergeEvidence(prop.rawEvidence, cur.rawEvidence) };
   });
 
   for (const prop of agentProposedItems) {
@@ -662,11 +668,8 @@ export function tryLocalTypoPatch(
     return applyFix(wrong, right, '즉시 수정');
   }
 
-  const implicitMatch = trimmed.match(
-    /^(?:방금\s*)?(.+?)(?:(?:이)?야|에요|예요|임|이야|라고\s*고쳐|로\s*수정|로\s*바꿔|였어|였음|맞아)[.!?]?$/,
-  );
-  if (!implicitMatch) return null;
-  const right = implicitMatch[1].replace(/^['"`]|['"`]$/g, '').trim();
+  const right = stripCorrectionEnding(trimmed);
+  if (right === null) return null;
   const rightTokens = right.split(/\s+/).filter(Boolean);
   if (right.length < 2 || rightTokens.length > 6) return null;
 
@@ -688,6 +691,17 @@ export function tryLocalTypoPatch(
 
   if (!best.span || best.score < minJamoScore) return null;
   return applyFix(best.span, right, '즉시 자동 매칭');
+}
+
+const CORRECTION_ENDING =
+  /^(?:방금\s*)?(.+?)(?:(?:이)?야|에요|예요|임|이야|라고\s*고쳐|로\s*수정|로\s*바꿔|였어|였음|맞아)[.!?]?$/;
+
+/** "높은 분을 마주쳤어요야" → "높은 분을 마주쳤어요"; null when the instruction is not a bare correction. */
+function stripCorrectionEnding(instruction: string): string | null {
+  const m = instruction.match(CORRECTION_ENDING);
+  if (!m) return null;
+  const right = m[1].replace(/^['"`]|['"`]$/g, '').trim();
+  return right.length >= 2 && right.split(/\s+/).length <= 6 ? right : null;
 }
 
 /** 0ms reclassification of the pinned bullet ("할 일로 바꿔줘", "이거 결정으로"). */
@@ -746,7 +760,8 @@ export async function applySteeringChatInstruction(params: {
   /** Bullet the user pinned; the instruction refers to exactly this item. */
   targetItemId?: string | null;
 }): Promise<SteeringPatchResult> {
-  const { endpoint, headers, model } = resolveLlmEndpoint(params.settings, params.proxy);
+  const llm = resolveLlmEndpoint(params.settings, params.proxy);
+  const { endpoint, headers } = llm;
   const nowMs = Date.now();
   const trimmed = params.instruction.trim();
 
@@ -797,13 +812,9 @@ export async function applySteeringChatInstruction(params: {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          model,
+        body: llmJsonRequestBody(llm, {
           temperature: 0,
           max_tokens: wantsDiagram ? 700 : 400,
-          reasoning: { effort: 'none' },
-          provider: { sort: 'latency' },
-          response_format: { type: 'json_object' },
           messages: [
             {
               role: 'system',
@@ -853,7 +864,7 @@ export async function applySteeringChatInstruction(params: {
         const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
         const content = json.choices?.[0]?.message?.content;
         if (content) {
-          const parsed = JSON.parse(content) as {
+          const parsed = parseLlmJson<{
             upsertItems?: Array<{
               id?: string;
               agenda?: string;
@@ -867,7 +878,7 @@ export async function applySteeringChatInstruction(params: {
             speakerRenames?: Array<{ from?: string; to?: string }>;
             mermaid?: string | null;
             reply?: string;
-          };
+          }>(content);
 
           const deleteSet = new Set(parsed.deleteIds ?? []);
           let nextItems = params.currentItems.filter((i) => !deleteSet.has(i.id));
@@ -914,10 +925,53 @@ export async function applySteeringChatInstruction(params: {
             }
           }
 
+          // A bare correction ("높은 분을 마주쳤어요야") must replace something that sounds like it
+          const bareCorrection = stripCorrectionEnding(trimmed);
           const newGlossaryRules = (parsed.glossaryFixes ?? [])
             .filter((g) => g.wrong?.trim() && g.right?.trim() && g.wrong.trim() !== g.right.trim())
-            .map((g) => ({ wrong: g.wrong!.trim(), right: g.right!.trim() }))
-            .filter((g) => !target || isReusableTerm(g.wrong, g.right));
+            .map((g) => ({
+              wrong: g.wrong!.trim(),
+              right: bareCorrection && g.right!.trim().startsWith(bareCorrection) ? bareCorrection : g.right!.trim(),
+            }))
+            .filter((g) => !target || isReusableTerm(g.wrong, g.right))
+            .filter((g) => !bareCorrection || jamoDiceSimilarity(g.wrong, g.right) >= 0.35)
+            .filter((g) => !bareCorrection || g.wrong.length <= bareCorrection.length * 2 + 6);
+          if (bareCorrection) {
+            // Never trust the model's free-form rewrite for a bare correction: only its
+            // {wrong, right} pair, applied as an exact replacement where `wrong` appears.
+            const scoped = target ? [target.id] : params.currentItems.slice(-8).map((i) => i.id);
+            for (const rule of newGlossaryRules) {
+              const exact = tryLocalTypoPatch(
+                `${rule.wrong} → ${rule.right}`,
+                params.currentItems.filter((i) => scoped.includes(i.id)),
+                params.currentMermaid,
+                nowMs,
+                1,
+              );
+              if (exact) {
+                const patched = new Map(exact.items.map((i) => [i.id, i]));
+                return {
+                  ...exact,
+                  items: params.currentItems.map((i) => patched.get(i.id) ?? i),
+                  newGlossaryRules: target && !isReusableTerm(rule.wrong, rule.right) ? [] : [rule],
+                  reply: `✓ "${rule.wrong} → ${rule.right}" 수정 (● 확정)`,
+                };
+              }
+            }
+            const loose =
+              (target &&
+                tryLocalTypoPatch(trimmed, params.currentItems, params.currentMermaid, nowMs, 0.42, target.id)) ||
+              tryLocalTypoPatch(trimmed, params.currentItems, params.currentMermaid, nowMs, 0.42);
+            if (loose) return loose;
+            return {
+              items: params.currentItems,
+              deletedIds: [],
+              newGlossaryRules: [],
+              mermaid: params.currentMermaid,
+              reply: `⚠ "${bareCorrection}"와 비슷하게 들린 구간을 찾지 못했습니다. 해당 불릿을 '이 항목 조향'으로 지정해 주세요.`,
+              affectedItemIds: [],
+            };
+          }
 
           const speakerRenames = (parsed.speakerRenames ?? [])
             .map((r) => ({ from: r.from?.trim() ?? '', to: r.to?.trim() ?? '' }))
@@ -960,12 +1014,25 @@ export async function applySteeringChatInstruction(params: {
     }
   }
 
-  // Deterministic offline fallback when no LLM API key is active
+  // Deterministic offline fallback when no LLM API key is active (or the LLM call failed)
   const offlineTypo =
     (target &&
       tryLocalTypoPatch(trimmed, params.currentItems, params.currentMermaid, nowMs, 0.5, target.id)) ||
     tryLocalTypoPatch(trimmed, params.currentItems, params.currentMermaid, nowMs, 0.5);
   if (offlineTypo) return offlineTypo;
+
+  // Commands that need the LLM must never be pasted into the minutes as a fake bullet
+  const offlineReply = offlineCommandReply(trimmed);
+  if (offlineReply) {
+    return {
+      items: params.currentItems,
+      deletedIds: [],
+      newGlossaryRules: [],
+      mermaid: params.currentMermaid,
+      reply: offlineReply,
+      affectedItemIds: [],
+    };
+  }
 
   const newId = `mi-steer-${nowMs}`;
   const kind: MinutesItemKind = DECISION_CUE.test(trimmed)
@@ -992,6 +1059,21 @@ export async function applySteeringChatInstruction(params: {
     reply: `✓ ${kind === 'decision' ? '결정' : kind === 'action' ? '할 일' : '핵심 요점'}으로 확정 반영 (●)`,
     affectedItemIds: [newId],
   };
+}
+
+const DIAGRAM_REQUEST = /mermaid|머메이드|다이어그램|구조도|흐름도|아키텍처/i;
+const EDIT_REQUEST =
+  /(?:압축|요약|정리해|합쳐|빼줘|지워|삭제|바꿔|고쳐|수정|보류로|확정으로|표시해)(?:줘|주세요|해)?[.!]?$/;
+
+/** Reply for an instruction the offline engine cannot execute, or null when it should become a new bullet. */
+function offlineCommandReply(instruction: string): string | null {
+  if (DIAGRAM_REQUEST.test(instruction)) {
+    return '⚠ 구조도 생성은 LLM 연결이 필요합니다 (설정 → LLM 키 또는 서버 프록시).';
+  }
+  if (EDIT_REQUEST.test(instruction)) {
+    return '⚠ 이 지시는 LLM 연결이 필요합니다. 대상 문구를 찾지 못해 회의록은 그대로 두었습니다.';
+  }
+  return null;
 }
 
 export function exportStructuredMinutesMarkdown(params: {
