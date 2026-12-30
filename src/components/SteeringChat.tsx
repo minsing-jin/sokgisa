@@ -12,6 +12,24 @@ interface SteeringChatProps {
   onUndo: () => void;
 }
 
+const QUICK_CHIPS = [
+  { label: '구조도 그려줘', text: '지금까지 논의된 핵심 흐름을 Mermaid 구조도로 그려줘' },
+  { label: '핵심 압축', text: '중복된 말은 합치고 핵심 요점만 간결하게 정리해줘' },
+  { label: '방금 건 보류', text: '방금 안건은 확정 말고 보류로 표시해줘' },
+];
+
+/** Agent confirmations arrive prefixed with "✓"; lift it out into a tinted check badge. */
+function MessageBubble({ message }: { message: SteeringMessage }) {
+  const confirmed = message.role === 'agent' ? message.text.match(/^✓\s*([\s\S]*)$/) : null;
+  if (!confirmed) return <div className="steer-bubble">{message.text}</div>;
+  return (
+    <div className="steer-bubble confirmed">
+      <span className="steer-check">✓</span>
+      <span>{confirmed[1]}</span>
+    </div>
+  );
+}
+
 export function SteeringChat({
   open,
   messages,
@@ -38,13 +56,17 @@ export function SteeringChat({
     onSend(clean);
     inputRef.current?.focus();
   };
+
   return (
     <aside
       className={`steer-pane${open ? ' open' : ''}`}
       aria-label="실시간 Steering 채팅"
     >
       <div className="steer-head">
-        <span>Steering</span>
+        <span className="steer-title">Steering</span>
+        <span className={`steer-status${isBusy ? ' busy' : ''}`} role="status">
+          {isBusy ? '반영 중' : '준비됨'}
+        </span>
         {canUndo && (
           <button type="button" className="txt" onClick={onUndo}>
             되돌리기 <kbd>⌘Z</kbd>
@@ -69,56 +91,73 @@ export function SteeringChat({
         {messages.map((m) => (
           <div key={m.id} className={`steer-msg ${m.role}`}>
             <span className="steer-ts mono">{formatTime(m.timestampSec)}</span>
-            <div className="steer-bubble">{m.text}</div>
+            <MessageBubble message={m} />
           </div>
         ))}
 
         {isBusy && (
           <div className="steer-msg agent">
-            <span className="steer-ts mono">…</span>
             <div className="steer-bubble busy">
+              <span className="steer-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
               {pendingCount > 0 ? `반영 중 · 대기 ${pendingCount}건` : '반영 중'}
             </div>
           </div>
         )}
       </div>
 
-      <div className="steer-chips" aria-label="빠른 조향">
-        {[
-          { label: '구조도 그려줘', text: '지금까지 논의된 핵심 흐름을 Mermaid 구조도로 그려줘' },
-          { label: '핵심 압축', text: '중복된 말은 합치고 핵심 요점만 간결하게 정리해줘' },
-          { label: '방금 건 보류', text: '방금 안건은 확정 말고 보류로 표시해줘' },
-        ].map((chip) => (
-          <button
-            key={chip.label}
-            type="button"
-            className="steer-chip"
-            onClick={() => onSend(chip.text)}
-          >
-            {chip.label}
-          </button>
-        ))}
-      </div>
+      <div className="steer-dock">
+        <div className="steer-chips" role="group" aria-label="빠른 조향">
+          {QUICK_CHIPS.map((chip) => (
+            <button
+              key={chip.label}
+              type="button"
+              className="steer-chip"
+              onClick={() => onSend(chip.text)}
+            >
+              {chip.label}
+            </button>
+          ))}
+        </div>
 
-      <form className="steer-form" onSubmit={submit}>
-        <input
-          ref={inputRef}
-          className="steer-inp"
-          value={text}
-          placeholder="예: 높은 분을 마주쳤어요야 / 못 들은 발언 추가…"
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) {
-              e.stopPropagation();
-            }
-          }}
-        />
-        <button type="submit" className="steer-send" disabled={!text.trim()}>
-          ↵
-        </button>
-      </form>
+        <form className="steer-form" onSubmit={submit}>
+          <input
+            ref={inputRef}
+            className="steer-inp"
+            value={text}
+            placeholder="예: 높은 분을 마주쳤어요야 / 못 들은 발언 추가…"
+            aria-label="Steering 지시"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                e.stopPropagation();
+              }
+            }}
+          />
+          <button
+            type="submit"
+            className="steer-send"
+            disabled={!text.trim()}
+            aria-label="보내기"
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+              <path
+                d="M8 13V3.5M3.75 7.5 8 3.25l4.25 4.25"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        </form>
+      </div>
     </aside>
   );
 }

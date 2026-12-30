@@ -149,8 +149,8 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
       speech_model: 'assemblyai-stt-3-7-realtime',
       speaker_labels: 'true',
       format_turns: 'true',
-      min_turn_silence: '450',
-      max_turn_silence: '750',
+      min_turn_silence: '350',
+      max_turn_silence: '650',
     });
     if (this.contextTerms.length > 0) {
       params.set('keyterms_prompt', JSON.stringify(this.contextTerms.slice(0, 100)));
@@ -166,7 +166,7 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
       this.audioCtx = ctx;
       if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
       const src = ctx.createMediaStreamSource(this.stream);
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
       const mute = ctx.createGain();
       mute.gain.value = 0;
       this.processor = proc;
@@ -205,12 +205,22 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
         if (data.type !== 'Turn' || !data.transcript?.trim()) return;
 
         if (!data.end_of_turn) {
-          // Render ONLY finalized clean words on partials (filters out Korean UTF-8 byte artifacts)
-          const cleanPartial = (data.words ?? [])
-            .filter((w) => w.word_is_final && w.text && !w.text.includes('\uFFFD'))
+          // Stream clean Korean/multilingual words in ~200ms while stripping UTF-8 partial artifacts
+          const fromWords = (data.words ?? [])
+            .filter(
+              (w) =>
+                w.text &&
+                !w.text.includes('\uFFFD') &&
+                !/^[0-9.?]+$/.test(w.text.trim()),
+            )
             .map((w) => w.text!)
             .join(' ')
             .trim();
+          const fallbackTranscript = data.transcript
+            .replace(/\uFFFD/g, '')
+            .replace(/\b\d{1,2}\s*[.?]?$/g, '')
+            .trim();
+          const cleanPartial = fromWords || fallbackTranscript;
           if (!cleanPartial) return;
           onEvent({
             text: cleanPartial,

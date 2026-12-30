@@ -522,19 +522,8 @@ export function useMeetingSession() {
                 setUtterances(curUtts);
                 sttRef.current?.updateContextTerms(curGlossary.map((g) => g.right));
               }
-              if (res.agentNote) {
-                setSteeringMessages((prevM) => [
-                  ...prevM,
-                  {
-                    id: `sm-auto-${Date.now()}`,
-                    role: 'agent',
-                    text: `↻ 자동 검수: ${res.agentNote}`,
-                    timestampSec: Math.floor(elapsedRef.current),
-                  },
-                ]);
-              }
             });
-          }, 1200);
+          }, 700);
 
           setBlocks((prevBlocks) => {
             const { blocks: nextBlocks, newLedgerItems, settledBlocks } = ingestUtteranceIntoBlocks({
@@ -1120,8 +1109,9 @@ export function useMeetingSession() {
     setBlocks(settled);
 
     const queue = buildRankedWrapUpQueue(settled, speakersRef.current, 7);
+    const hasFlaggedWrapUp = queue.some((c) => c.reason === 'flag');
     setVerifyCards(queue);
-    if (queue.length > 0) {
+    if (hasFlaggedWrapUp || (queue.length > 0 && structuredItemsRef.current.length === 0)) {
       setPhase('verify');
     } else {
       setIsSynthesizing(true);

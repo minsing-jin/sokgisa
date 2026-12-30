@@ -1,10 +1,17 @@
 import { useState } from 'react';
 import { exportStructuredMinutesMarkdown } from '../engine/agenticMinutes';
 import { exportLivingMinutesMarkdown } from '../engine/livingMinutes';
-import type { MinutesBlock, MinutesDocument } from '../types/meeting';
+import type {
+  LedgerItem,
+  MinutesBlock,
+  MinutesDocument,
+  Provenance,
+  StructuredMinutesItem,
+} from '../types/meeting';
 import { formatTime } from '../types/meeting';
 import { MermaidDiagram } from './MermaidDiagram';
 import { ProvenanceGlyph } from './ProvenanceGlyph';
+
 interface MinutesViewProps {
   active: boolean;
   doc: MinutesDocument | null;
@@ -12,6 +19,82 @@ interface MinutesViewProps {
   onTitleChange: (title: string) => void;
   onPlayAt: (sec: number) => void;
   onBack: () => void;
+}
+
+/** One printed line of the document, whichever pipeline produced it. */
+interface DocRow {
+  id: string;
+  timestampSec: number;
+  provenance: Provenance;
+  who?: string;
+  text: string;
+  kind?: 'decision' | 'action';
+  note?: string;
+  flagged?: boolean;
+}
+
+interface DocBody {
+  keyRows: DocRow[];
+  sections: Array<{ title: string; rows: DocRow[] }>;
+}
+
+function rowFromItem(item: StructuredMinutesItem): DocRow {
+  return {
+    id: item.id,
+    timestampSec: item.timestampSec,
+    provenance: item.provenance,
+    who: item.speakers.join(' · '),
+    text: item.summary,
+    kind: item.kind === 'point' ? undefined : item.kind,
+    note: item.proofreadNote,
+  };
+}
+
+function buildBody(doc: MinutesDocument, groupByAgenda: boolean): DocBody {
+  if (doc.structuredItems && doc.structuredItems.length > 0) {
+    const items = doc.structuredItems;
+    const keyRows = [
+      ...items.filter((i) => i.kind === 'decision'),
+      ...items.filter((i) => i.kind === 'action'),
+    ].map(rowFromItem);
+    if (!groupByAgenda) {
+      return { keyRows, sections: [{ title: '전체 기록', rows: items.map(rowFromItem) }] };
+    }
+    const byAgenda = new Map<string, DocRow[]>();
+    for (const item of items) {
+      if (item.kind !== 'point') continue;
+      const key = item.agenda || '주요 논의';
+      const rows = byAgenda.get(key);
+      if (rows) rows.push(rowFromItem(item));
+      else byAgenda.set(key, [rowFromItem(item)]);
+    }
+    return { keyRows, sections: Array.from(byAgenda, ([title, rows]) => ({ title, rows })) };
+  }
+
+  const speakerNames = new Map(doc.speakers.map((s) => [s.id, s.name]));
+  const rowFromLedger = (l: LedgerItem): DocRow => ({
+    id: l.id,
+    timestampSec: l.timestampSec,
+    provenance: l.provenance,
+    who: l.speakerId && speakerNames.get(l.speakerId),
+    text: l.text,
+    kind: l.kind,
+  });
+  const rowFromBlock = (b: MinutesBlock): DocRow => ({
+    id: b.id,
+    timestampSec: b.timestampSec,
+    provenance: b.provenance,
+    who: speakerNames.get(b.speakerId),
+    text: b.text,
+    note: b.revisedOnce ? '다듬어짐' : undefined,
+    flagged: b.flagged,
+  });
+  return {
+    keyRows: [...doc.decisions, ...doc.actions].map(rowFromLedger),
+    sections: groupByAgenda
+      ? doc.byAgenda.map((g) => ({ title: g.agendaTitle, rows: g.blocks.map(rowFromBlock) }))
+      : [{ title: '기록', rows: doc.blocks.map(rowFromBlock) }],
+  };
 }
 
 export function MinutesView({
@@ -25,7 +108,7 @@ export function MinutesView({
   const [groupByAgenda, setGroupByAgenda] = useState(true);
   const [copied, setCopied] = useState(false);
 
-  const speakerMap = new Map((doc?.speakers ?? []).map((s) => [s.id, s.name]));
+  const body = doc && buildBody(doc, groupByAgenda);
 
   const buildMarkdown = () => {
     if (!doc) return '';
@@ -65,32 +148,40 @@ export function MinutesView({
     URL.revokeObjectURL(url);
   };
 
-  const renderBlockRow = (b: MinutesBlock) => {
-    const who = speakerMap.get(b.speakerId);
-    return (
-      <div className="row" key={b.id}>
-        <button type="button" className="ts" onClick={() => onPlayAt(b.timestampSec)}>
-          {formatTime(b.timestampSec)} <b>▶</b>
-        </button>
-        <span className="mark">
-          <ProvenanceGlyph provenance={b.provenance} />
-        </span>
-        <div className="text">
-          {who && <span className="spk-runin">{who}</span>}
-          {b.text}
-        </div>
-        <span className="rev" />
-        <div className="ledger">
-          {(b.flagged || b.revisedOnce) && (
-            <div className="ledger-line">
-              {b.flagged && <span className="ledger-flag">⚑</span>}
-              {b.revisedOnce && <span className="rev-mark">↻</span>}
-            </div>
+  const renderRow = (row: DocRow) => (
+    <div className="row" key={row.id}>
+      <button
+        type="button"
+        className="ts"
+        onClick={() => onPlayAt(row.timestampSec)}
+        title="3초 원음 재생"
+      >
+        {formatTime(row.timestampSec)} <b>▶</b>
+      </button>
+      <span className="mark">
+        <ProvenanceGlyph provenance={row.provenance} />
+      </span>
+      <div className="text">
+        <div className="m-line">
+          {row.kind && (
+            <span className={`m-kind ${row.kind}`}>
+              {row.kind === 'decision' ? '결정' : '할 일'}
+            </span>
           )}
+          <span className="m-summary">
+            {row.who && <span className="spk-runin">{row.who}</span>}
+            {row.text}
+          </span>
         </div>
+        {(row.flagged || row.note) && (
+          <div className="m-meta-row">
+            {row.flagged && <span className="ledger-flag">⚑ 표시한 순간</span>}
+            {row.note && <span className="m-proof">↻ {row.note}</span>}
+          </div>
+        )}
       </div>
-    );
-  };
+    </div>
+  );
 
   const speakerSummary = doc?.speakers
     .slice(0, 4)
@@ -121,14 +212,10 @@ export function MinutesView({
         </div>
       </header>
 
-      {doc && (
+      {doc && body && (
         <article className="sheet">
-          <div className="row">
+          <div className="row row-head">
             <div className="doc-head">
-              <p className="doc-meta mono">
-                {doc.dateIso} · {formatTime(doc.durationSec)} · 검증 {doc.verifiedPercent}%
-                {speakerSummary ? ` · ${speakerSummary}` : ''}
-              </p>
               <textarea
                 className="doc-title-inp"
                 rows={2}
@@ -136,193 +223,36 @@ export function MinutesView({
                 onChange={(e) => onTitleChange(e.target.value)}
                 aria-label="회의 제목"
               />
+              <p className="doc-meta">
+                <span className="mono">{doc.dateIso}</span>
+                <span className="mono">{formatTime(doc.durationSec)}</span>
+                <span className="doc-verified">검증 {doc.verifiedPercent}%</span>
+                {speakerSummary && <span>{speakerSummary}</span>}
+              </p>
             </div>
           </div>
 
-          {doc.structuredItems && doc.structuredItems.length > 0 ? (
-            <>
-              {(() => {
-                const decisions = doc.structuredItems.filter((i) => i.kind === 'decision');
-                const actions = doc.structuredItems.filter((i) => i.kind === 'action');
-                const discussionItems = groupByAgenda
-                  ? doc.structuredItems.filter((i) => i.kind === 'point')
-                  : doc.structuredItems;
-                const agendaOrder: string[] = [];
-                const byAgenda = new Map<string, typeof doc.structuredItems>();
-                for (const item of discussionItems) {
-                  const key = item.agenda || '주요 논의';
-                  if (!byAgenda.has(key)) {
-                    agendaOrder.push(key);
-                    byAgenda.set(key, []);
-                  }
-                  byAgenda.get(key)!.push(item);
-                }
-                const renderItem = (item: (typeof doc.structuredItems)[number]) => (
-                  <div className="row" key={item.id}>
-                    <button type="button" className="ts" onClick={() => onPlayAt(item.timestampSec)}>
-                      {formatTime(item.timestampSec)} <b>▶</b>
-                    </button>
-                    <span className="mark">
-                      <ProvenanceGlyph provenance={item.provenance} />
-                    </span>
-                    <div className="text">
-                      {item.speakers.length > 0 && (
-                        <span className="spk-runin">{item.speakers.join(' · ')}</span>
-                      )}
-                      {item.summary}
-                    </div>
-                    <span className="rev" />
-                    <div className="ledger">
-                      {(item.kind !== 'point' || item.proofreadNote) && (
-                        <div className="ledger-line">
-                          {item.kind === 'decision' ? '결정' : item.kind === 'action' ? '할 일' : ''}
-                          {item.proofreadNote && <span className="rev-mark"> ↻</span>}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-                return (
-                  <>
-                    {decisions.length > 0 && (
-                      <>
-                        <div className="row">
-                          <h2 className="sec-label">핵심 결정</h2>
-                        </div>
-                        {decisions.map(renderItem)}
-                      </>
-                    )}
-                    {actions.length > 0 && (
-                      <>
-                        <div className="row">
-                          <h2 className="sec-label">할 일</h2>
-                        </div>
-                        {actions.map(renderItem)}
-                      </>
-                    )}
-                    {groupByAgenda ? (
-                      agendaOrder.map((agenda) => (
-                        <div key={agenda}>
-                          <div className="row topic-row">
-                            <span className="ts" />
-                            <span className="mark" />
-                            <div className="text">
-                              <div className="topic-rule" />
-                              <h2 className="topic-title">{agenda}</h2>
-                            </div>
-                            <span className="rev" />
-                            <span className="ledger" />
-                          </div>
-                          {(byAgenda.get(agenda) ?? []).map(renderItem)}
-                        </div>
-                      ))
-                    ) : (
-                      <>
-                        <div className="row">
-                          <h2 className="sec-label">전체 기록</h2>
-                        </div>
-                        {doc.structuredItems.map(renderItem)}
-                      </>
-                    )}
-                    {doc.mermaid && (
-                      <div className="row">
-                        <span className="ts" />
-                        <span className="mark" />
-                        <div className="text">
-                          <div className="topic-rule" />
-                          <MermaidDiagram code={doc.mermaid} />
-                        </div>
-                        <span className="rev" />
-                        <span className="ledger" />
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
-            </>
-          ) : (
-            <>
-              {doc.decisions.length > 0 && (
-                <>
-                  <div className="row">
-                    <h2 className="sec-label">결정</h2>
-                  </div>
-                  {doc.decisions.map((d) => (
-                    <div className="row" key={d.id}>
-                      <button type="button" className="ts" onClick={() => onPlayAt(d.timestampSec)}>
-                        {formatTime(d.timestampSec)} <b>▶</b>
-                      </button>
-                      <span className="mark">
-                        <ProvenanceGlyph provenance={d.provenance} />
-                      </span>
-                      <div className="text">
-                        {d.speakerId && speakerMap.get(d.speakerId) && (
-                          <span className="spk-runin">{speakerMap.get(d.speakerId)}</span>
-                        )}
-                        {d.text}
-                      </div>
-                      <span className="rev" />
-                      <div className="ledger">
-                        <div className="ledger-line">결정</div>
-                      </div>
-                    </div>
-                  ))}
-                </>
-              )}
+          {body.keyRows.length > 0 && (
+            <section className="m-sec m-sec-key">
+              <h2 className="m-sec-label">
+                핵심 결정 · 할 일
+                <span className="m-count mono">{body.keyRows.length}</span>
+              </h2>
+              {body.keyRows.map(renderRow)}
+            </section>
+          )}
 
-              {doc.actions.length > 0 && (
-                <>
-                  <div className="row">
-                    <h2 className="sec-label">할 일</h2>
-                  </div>
-                  {doc.actions.map((a) => (
-                    <div className="row" key={a.id}>
-                      <button type="button" className="ts" onClick={() => onPlayAt(a.timestampSec)}>
-                        {formatTime(a.timestampSec)} <b>▶</b>
-                      </button>
-                      <span className="mark">
-                        <ProvenanceGlyph provenance={a.provenance} />
-                      </span>
-                      <div className="text">
-                        {a.speakerId && speakerMap.get(a.speakerId) && (
-                          <span className="spk-runin">{speakerMap.get(a.speakerId)}</span>
-                        )}
-                        {a.text}
-                      </div>
-                      <span className="rev" />
-                      <div className="ledger">
-                        <div className="ledger-line">할 일</div>
-                      </div>
-                    </div>
-                  ))}
-                </>
-              )}
+          {body.sections.map((section) => (
+            <section className="m-sec" key={section.title}>
+              <h2 className="topic-title">{section.title}</h2>
+              {section.rows.map(renderRow)}
+            </section>
+          ))}
 
-              {groupByAgenda ? (
-                doc.byAgenda.map((group) => (
-                  <div key={group.agendaTitle}>
-                    <div className="row topic-row">
-                      <span className="ts" />
-                      <span className="mark" />
-                      <div className="text">
-                        <div className="topic-rule" />
-                        <h2 className="topic-title">{group.agendaTitle}</h2>
-                      </div>
-                      <span className="rev" />
-                      <span className="ledger" />
-                    </div>
-                    {group.blocks.map(renderBlockRow)}
-                  </div>
-                ))
-              ) : (
-                <>
-                  <div className="row">
-                    <h2 className="sec-label">기록</h2>
-                  </div>
-                  {doc.blocks.map(renderBlockRow)}
-                </>
-              )}
-            </>
+          {doc.structuredItems && doc.structuredItems.length > 0 && doc.mermaid && (
+            <section className="m-sec m-sec-diagram">
+              <MermaidDiagram code={doc.mermaid} />
+            </section>
           )}
         </article>
       )}

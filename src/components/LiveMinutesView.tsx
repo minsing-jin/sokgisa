@@ -3,6 +3,7 @@ import type { StructuredMinutesItem } from '../types/meeting';
 import { formatTime } from '../types/meeting';
 import { MermaidDiagram } from './MermaidDiagram';
 import { ProvenanceGlyph } from './ProvenanceGlyph';
+
 interface LiveMinutesViewProps {
   title: string;
   items: StructuredMinutesItem[];
@@ -16,6 +17,28 @@ interface LiveMinutesViewProps {
   errorMessage: string | null;
   onTitleChange: (title: string) => void;
   onPlayAt: (sec: number) => void;
+}
+
+/** Evidence lines arrive as "[00:14] 화자: 발언", "[00:14 / 14s] 화자: 발언" or "[Steering] 지시". */
+function EvidenceLine({ line }: { line: string }) {
+  const spoken = line.match(/^\[(\d+:\d{2})(?:\s*\/[^\]]*)?\]\s*([^:]{1,24}):\s*(.*)$/);
+  if (spoken) {
+    return (
+      <div className="m-quote">
+        <span className="m-quote-src">
+          <span className="mono">{spoken[1]}</span> {spoken[2]}
+        </span>
+        <span>{spoken[3]}</span>
+      </div>
+    );
+  }
+  const tagged = line.match(/^\[([^\]]+)\]\s*(.*)$/);
+  return (
+    <div className="m-quote">
+      {tagged && <span className="m-quote-src">{tagged[1]}</span>}
+      <span>{tagged ? tagged[2] : line}</span>
+    </div>
+  );
 }
 
 export function LiveMinutesView({
@@ -50,16 +73,17 @@ export function LiveMinutesView({
     }
     byAgenda.get(key)!.push(item);
   }
+
+  const interimWords = interimText.split(/\s+/).filter(Boolean);
+
   const renderItem = (item: StructuredMinutesItem) => {
     const isExpanded = expandedId === item.id;
     const isFlashed = flashSet.has(item.id);
-    const kindLabel =
-      item.kind === 'decision' ? '결정' : item.kind === 'action' ? '할 일' : '';
 
     return (
       <div
         key={item.id}
-        className={`m-item${isFlashed ? ' flash' : ''}`}
+        className={`m-item${isFlashed ? ' flash' : ''}${isExpanded ? ' expanded' : ''}`}
       >
         <button
           type="button"
@@ -75,30 +99,43 @@ export function LiveMinutesView({
         </span>
 
         <div className="m-body">
-          <button
-            type="button"
-            className="m-text"
-            onClick={() => setExpandedId(isExpanded ? null : item.id)}
-            title="클릭해 원문 근거 보기"
-          >
-            {item.speakers.length > 0 && (
-              <span className="spk-runin">{item.speakers.join(' · ')}</span>
+          <div className="m-line">
+            {item.kind !== 'point' && (
+              <span className={`m-kind ${item.kind}`}>
+                {item.kind === 'decision' ? '결정' : '할 일'}
+              </span>
             )}
-            <span>{item.summary}</span>
-          </button>
-
-          <div className="m-meta-row">
-            {kindLabel && <span className="m-kind">{kindLabel}</span>}
-            {item.proofreadNote && (
-              <span className="m-proof">↻ {item.proofreadNote}</span>
-            )}
+            <button
+              type="button"
+              className="m-text"
+              onClick={() => setExpandedId(isExpanded ? null : item.id)}
+              aria-expanded={isExpanded}
+              title="클릭해 원문 근거 보기"
+              data-hint={item.rawEvidence ? (isExpanded ? '접기' : '원문 보기') : undefined}
+            >
+              <span className="m-summary">
+                {item.speakers.length > 0 && (
+                  <span className="spk-runin">{item.speakers.join(' · ')}</span>
+                )}
+                <span>{item.summary}</span>
+              </span>
+            </button>
           </div>
+
+          {item.proofreadNote && (
+            <div className="m-meta-row">
+              <span className="m-proof">↻ {item.proofreadNote}</span>
+            </div>
+          )}
 
           {isExpanded && item.rawEvidence && (
             <div className="m-evidence">
-              {item.rawEvidence.split('\n').map((line, i) => (
-                <div key={i}>{line}</div>
-              ))}
+              {item.rawEvidence
+                .split('\n')
+                .filter((line) => line.trim())
+                .map((line, i) => (
+                  <EvidenceLine key={i} line={line} />
+                ))}
             </div>
           )}
         </div>
@@ -121,8 +158,11 @@ export function LiveMinutesView({
 
         {/* Live Highlights: Decisions & Action Items at a glance */}
         {(decisions.length > 0 || actions.length > 0) && (
-          <section className="m-sec">
-            <h3 className="m-sec-label">핵심 결정 · 할 일</h3>
+          <section className="m-sec m-sec-key">
+            <h3 className="m-sec-label">
+              핵심 결정 · 할 일
+              <span className="m-count mono">{decisions.length + actions.length}</span>
+            </h3>
             {decisions.map(renderItem)}
             {actions.map(renderItem)}
           </section>
@@ -131,10 +171,7 @@ export function LiveMinutesView({
         {/* Agenda-grouped Live Structured Minutes */}
         {agendaOrder.map((agenda) => (
           <section className="m-sec" key={agenda}>
-            <div className="topic-rule" />
-            <h2 className="topic-title" style={{ marginBottom: 12 }}>
-              {agenda}
-            </h2>
+            <h2 className="topic-title">{agenda}</h2>
             {(byAgenda.get(agenda) ?? []).map(renderItem)}
           </section>
         ))}
@@ -142,25 +179,10 @@ export function LiveMinutesView({
         {/* Live Rendered Mermaid Diagram on the Left Canvas (auto-updated via Steering Chat) */}
         {mermaid && (
           <section className="m-sec m-sec-diagram">
-            <div className="topic-rule" />
             <MermaidDiagram code={mermaid} />
           </section>
         )}
-        {/* Quiet live STT stream strip (always visible below structured minutes while recording) */}
-        {(isRecording || interimText) && (
-          <div className="m-tail">
-            <span className="ts mono">{formatTime(elapsedSec)}</span>
-            <span className="mark">
-              <i className="live-pulse" aria-hidden="true" />
-            </span>
-            <div className="m-tail-text">
-              <span className="m-tail-badge">실시간 STT</span>
-              {activeSpeakerName && <span className="spk-runin">{activeSpeakerName}</span>}
-              <span>{interimText || '음성을 실시간으로 받아적고 있습니다…'}</span>
-              <span className="tail-caret" aria-hidden="true" />
-            </div>
-          </div>
-        )}
+
         {!isRecording && items.length === 0 && (
           <p className="agentic-empty">
             오른쪽 위 <b>녹음</b>을 누르거나, 설정에서 오디오 파일을 올려 시작하세요. AI가 말소리를 실시간 회의록으로 정리하고, 오른쪽 채팅으로 바로 조향할 수 있습니다.
@@ -168,6 +190,37 @@ export function LiveMinutesView({
         )}
 
         {errorMessage && <p className="err-inline">{errorMessage}</p>}
+
+        {/* Live Transcription Bar: docked to the bottom of the canvas while speech streams in */}
+        {(isRecording || interimText) && (
+          <div className="m-tail">
+            <div className="m-tail-head">
+              <span className="m-tail-badge">
+                <i className="live-pulse" aria-hidden="true" />
+                LIVE STT
+              </span>
+              {activeSpeakerName && <span className="m-tail-speaker">{activeSpeakerName}</span>}
+              <span className="m-tail-time mono">{formatTime(elapsedSec)}</span>
+            </div>
+            <div className={`m-tail-text${interimWords.length > 0 ? '' : ' idle'}`}>
+              <p>
+                {/* Index keys: only newly heard words mount, so only they animate in */}
+                {interimWords.length > 0
+                  ? interimWords.map((word, i) => (
+                      <span key={i}>
+                        <span
+                          className={`stt-word${i === interimWords.length - 1 ? ' fresh' : ''}`}
+                        >
+                          {word}
+                        </span>{' '}
+                      </span>
+                    ))
+                  : '음성을 실시간으로 받아적고 있습니다…'}
+                <span className="tail-caret" aria-hidden="true" />
+              </p>
+            </div>
+          </div>
+        )}
       </div>
     </main>
   );
