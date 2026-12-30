@@ -41,7 +41,7 @@ function parseMermaidFlow(code: string): ParsedFlow | null {
   const lines = code
     .replace(/^```(?:mermaid)?\s*/i, '')
     .replace(/```\s*$/, '')
-    .split(/\r?\n/)
+    .split(/[\r\n;]+/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('%%'));
   if (lines.length === 0) return null;
@@ -65,7 +65,7 @@ function parseMermaidFlow(code: string): ParsedFlow | null {
     if (/^(?:subgraph|end|classDef|class|style|click)\b/i.test(line)) continue;
 
     // Support chained arrows: A[a] --> B[b] -->|lbl| C[c]
-    const parts = line.split(/\s*(-->|-\.->|==>)\s*(?:\|([^|]+)\|\s*)?/);
+    const parts = line.split(/\s*(-{2,}>|-\.->|={2,}>)\s*(?:\|([^|]+)\|\s*)?/);
     if (parts.length >= 4) {
       let prevNode = parseNodeToken(parts[0]);
       if (prevNode) upsert(prevNode);

@@ -144,6 +144,7 @@ export function useMeetingSession() {
   const synthTimerRef = useRef<number | null>(null);
   const flashItemsTimerRef = useRef<number | null>(null);
   const steeringEpochRef = useRef(0);
+  const rollingSttRef = useRef('');
   const proofreadAbortRef = useRef<AbortController | null>(null);
   const steeringQueueRef = useRef<string[]>([]);
   const steeringRunningRef = useRef(false);
@@ -441,12 +442,18 @@ export function useMeetingSession() {
         onEvent: (ev) => {
           const applied = applyGlossaryToText(ev.text, glossaryRef.current);
           if (!ev.isFinal) {
-            setInterimText(applied.text);
+            const combined = rollingSttRef.current
+              ? `${rollingSttRef.current} ${applied.text}`
+              : applied.text;
+            setInterimText(combined.length > 96 ? `…${combined.slice(-94).trimStart()}` : combined);
             return;
           }
-          setInterimText('');
+          const nextRolling = rollingSttRef.current
+            ? `${rollingSttRef.current} ${applied.text}`
+            : applied.text;
+          rollingSttRef.current = nextRolling.length > 64 ? nextRolling.slice(-64).replace(/^\S*\s+/, '') : nextRolling;
+          setInterimText(rollingSttRef.current);
           recordAbSample(ev.providerId, ev.confidence, ev.latencyMs, applied.text);
-
           const speakerList = speakersRef.current;
           const resolvedSpeakerId =
             ev.speakerKey && ev.speakerKey >= 1 && ev.speakerKey <= speakerList.length
@@ -614,6 +621,7 @@ export function useMeetingSession() {
 
       try {
         const { stream } = await audioRef.current.startFromAudioFile(source, startSec);
+        rollingSttRef.current = '';
         await wireAndStartAdapters(stream, startSec);
       } catch {
         setErrorMessage('오디오 파일 스트리밍을 시작하지 못했습니다.');
@@ -1273,6 +1281,7 @@ export function useMeetingSession() {
     setIsRecording(false);
     setIsSyncingAgent(false);
     setIsSteeringBusy(false);
+    rollingSttRef.current = '';
     setElapsedSec(0);
     setUtterances([]);
     setInterimText('');

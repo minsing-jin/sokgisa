@@ -146,11 +146,11 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
     const params = new URLSearchParams({
       token,
       sample_rate: '16000',
-      speech_model: 'assemblyai-stt-3-7-realtime',
+      speech_model: 'assemblyai-stt-3-7-realtime-agent',
       speaker_labels: 'true',
       format_turns: 'true',
       min_turn_silence: '350',
-      max_turn_silence: '650',
+      max_turn_silence: '700',
     });
     if (this.contextTerms.length > 0) {
       params.set('keyterms_prompt', JSON.stringify(this.contextTerms.slice(0, 100)));
@@ -160,7 +160,7 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
     this.ws = ws;
 
     ws.onopen = async () => {
-      onStatus('AssemblyAI STT-3.7-Realtime 연결됨');
+      onStatus('AssemblyAI STT-3.7-Realtime-Agent 연결됨');
       if (!this.stream) return;
       const ctx = new AudioContext();
       this.audioCtx = ctx;
@@ -205,25 +205,19 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
         if (data.type !== 'Turn' || !data.transcript?.trim()) return;
 
         if (!data.end_of_turn) {
-          // Stream clean Korean/multilingual words in ~200ms while stripping UTF-8 partial artifacts
-          const fromWords = (data.words ?? [])
-            .filter(
-              (w) =>
-                w.text &&
-                !w.text.includes('\uFFFD') &&
-                !/^[0-9.?]+$/.test(w.text.trim()),
-            )
-            .map((w) => w.text!)
-            .join(' ')
-            .trim();
-          const fallbackTranscript = data.transcript
+          // Stream clean real-time words (strip UTF-8 partial artifacts & brief filler blips like "I" / "Uh," / ",")
+          const rawPartial = data.transcript
             .replace(/\uFFFD/g, '')
             .replace(/\b\d{1,2}\s*[.?]?$/g, '')
             .trim();
-          const cleanPartial = fromWords || fallbackTranscript;
-          if (!cleanPartial) return;
+          if (!rawPartial || /^[\s,.;:!?]+$/.test(rawPartial) || /^(?:I|Uh|Um|Ah)[.,!?]?$/i.test(rawPartial)) {
+            return;
+          }
+          if (this.settings.language === 'ko' && !/[가-힣]/.test(rawPartial) && rawPartial.length <= 10) {
+            return;
+          }
           onEvent({
-            text: cleanPartial,
+            text: rawPartial,
             isFinal: false,
             confidence: 0.88,
             speakerKey: this.mapSpeakerLabel(data.speaker_label),
