@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applySteeringChatInstruction,
   exportStructuredMinutesMarkdown,
   mergeBackgroundAgentItems,
   mergeSteeringPatch,
+  parseSpeakerRenames,
+  renameItemSpeakers,
+  runProofreaderAndSynthesizerAgent,
   synthesizeMinutesOffline,
 } from './agenticMinutes';
 import { parseComposerInput, parsePreFlightPaste } from './composerParser';
@@ -20,7 +23,12 @@ import { buildFocusQuestionFromAnomaly, refineSpokenKoreanOffline } from './minu
 import { buildRankedWrapUpQueue } from './verifyGate';
 import { resolveSttRoute } from '../services/sttRouter';
 import { DEFAULT_SETTINGS } from '../services/storage';
-import type { MinutesBlock, SpeakerCluster, TranscriptUtterance } from '../types/meeting';
+import type {
+  MinutesBlock,
+  SpeakerCluster,
+  StructuredMinutesItem,
+  TranscriptUtterance,
+} from '../types/meeting';
 
 const SPEAKERS: SpeakerCluster[] = [
   { id: 'sp-1', key: 1, name: '화자 1', isNamed: false },
@@ -449,5 +457,226 @@ describe('v4 Agentic Live Minutes & Real-Time Steering Chat', () => {
     expect(merged).toHaveLength(2);
     expect(merged[0].summary).toBe('예산 2억 보류 확정');
     expect(merged[1].id).toBe('mi-live-arrived-during-llm');
+  });
+});
+
+describe('Live demo regressions: fragments, duplicates, renames, pinned steering', () => {
+  const NO_LLM = { hasAssemblyAi: false, hasOpenAi: false, hasOpenRouter: false };
+
+  function makeItem(
+    id: string,
+    timestampSec: number,
+    summary: string,
+    extra: Partial<StructuredMinutesItem> = {},
+  ): StructuredMinutesItem {
+    return {
+      id,
+      agenda: '추가 질의',
+      kind: 'point',
+      summary,
+      speakers: ['화자 1'],
+      timestampSec,
+      rawEvidence: `evidence-${id}`,
+      provenance: 'ai',
+      updatedAtMs: 1000,
+      ...extra,
+    };
+  }
+
+  function steer(
+    instruction: string,
+    currentItems: StructuredMinutesItem[],
+    targetItemId?: string | null,
+  ) {
+    return applySteeringChatInstruction({
+      instruction,
+      currentItems,
+      recentUtterances: [],
+      currentAgenda: '추가 질의',
+      elapsedSec: 60,
+      speakers: SPEAKERS,
+      glossary: [],
+      settings: DEFAULT_SETTINGS,
+      proxy: NO_LLM,
+      targetItemId,
+    });
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('skips pure fillers and merges short same-speaker turns, even into a long proofread bullet', () => {
+    const synth = (currentItems: StructuredMinutesItem[], newUtterances: TranscriptUtterance[]) =>
+      synthesizeMinutesOffline({
+        currentItems,
+        newUtterances,
+        currentAgenda: '추가 질의',
+        speakers: SPEAKERS,
+        glossary: [],
+      });
+
+    const items = synth([], [
+      makeUtt('u1', 8, '네.'),
+      makeUtt('u2', 10, '그냥 그...'),
+      makeUtt('u3', 12, '그 사건만 아니었고.'),
+      makeUtt('u4', 15, '당시 상황 전반을 설명드린 것입니다.'),
+      makeUtt('u5', 16, '어.'),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0].summary).toBe('그 사건만 아니었고. 당시 상황 전반을 설명드린 것입니다.');
+    expect(items[0].rawEvidence.split('\n')).toHaveLength(2);
+
+    const long = makeItem('mi-long', 20, '참고인은 당시 상황을 순서대로 설명함. '.repeat(6).trim(), {
+      provenance: 'verified',
+    });
+    const extended = synth([long], [makeUtt('u6', 30, '그 사건만 아니었고.')]);
+    expect(extended).toHaveLength(1);
+    expect(extended[0].provenance).toBe('ai');
+    expect(synth([long], [makeUtt('u7', 60, '그 사건만 아니었고.')])).toHaveLength(2);
+    expect(synth([{ ...long, provenance: 'human' }], [makeUtt('u8', 30, '그 사건만 아니었고.')])).toHaveLength(2);
+  });
+
+  it('collapses adjacent duplicate AI bullets but keeps human ink and differing facts', () => {
+    const dup = '참고인 발언의 구체적인 맥락과 의도를 파악하기 위한 추가 질의 진행 중.';
+    const near = '참고인 발언의 구체적 맥락과 의도를 파악하기 위한 추가 질의 진행 중';
+    const merged = mergeBackgroundAgentItems(
+      [makeItem('a', 23, dup)],
+      [makeItem('a', 23, dup), makeItem('b', 26, dup), makeItem('c', 29, near, { speakers: ['화자 2'] })],
+      2000,
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ id: 'a', timestampSec: 23, summary: dup, speakers: ['화자 1', '화자 2'] });
+    expect(merged[0].rawEvidence).toBe('evidence-a\nevidence-b\nevidence-c');
+
+    const distinct = [
+      makeItem('q1', 10, '1분기 예산 집행 현황에 대한 상세 보고 진행'),
+      makeItem('q2', 14, '2분기 예산 집행 현황에 대한 상세 보고 진행'),
+      makeItem('h', 18, '2분기 예산 집행 현황에 대한 상세 보고 진행', { provenance: 'human' }),
+    ];
+    expect(mergeBackgroundAgentItems(distinct, [], 2000)).toEqual(distinct);
+  });
+
+  it('does not revert speech merged into an untouched bullet while a Steering call was in flight', () => {
+    const snapshot = [makeItem('a', 10, '첫 발언'), makeItem('b', 20, '둘째 발언')];
+    const latest = [snapshot[0], { ...snapshot[1], summary: '둘째 발언 이어진 내용', updatedAtMs: 1500 }];
+    const merged = mergeSteeringPatch(latest, {
+      items: [{ ...snapshot[0], summary: '고친 발언', provenance: 'human', updatedAtMs: 1400 }, snapshot[1]],
+      deletedIds: [],
+      newGlossaryRules: [],
+      reply: '✓',
+      affectedItemIds: ['a'],
+    });
+    expect(merged.map((i) => i.summary)).toEqual(['고친 발언', '둘째 발언 이어진 내용']);
+  });
+
+  it('parses speaker renames locally and applies them to past minutes', async () => {
+    const items = [makeItem('a', 10, '질의', { speakers: ['화자 1', '화자 2'] }), makeItem('b', 20, '기타', { speakers: [] })];
+    const patch = await steer('화자 1은 국회의원, 화자 2는 하니야', items);
+    expect(patch.speakerRenames).toEqual([
+      { from: '화자 1', to: '국회의원' },
+      { from: '화자 2', to: '하니' },
+    ]);
+    expect(patch.items).toHaveLength(2);
+    expect(patch.newGlossaryRules).toEqual([]);
+    expect(patch.affectedItemIds).toEqual(['a']);
+
+    const renamed = renameItemSpeakers(items, SPEAKERS, new Map([['sp-1', '국회의원'], ['sp-2', '하니']]));
+    expect(renamed[0].speakers).toEqual(['국회의원', '하니']);
+    expect(renamed[1]).toBe(items[1]);
+
+    expect(parseSpeakerRenames('1번은 위원장', SPEAKERS)).toEqual([{ from: '화자 1', to: '위원장' }]);
+    expect(parseSpeakerRenames('화자 2 하니로 바꿔줘', SPEAKERS)).toEqual([{ from: '화자 2', to: '하니' }]);
+    expect(parseSpeakerRenames('화자 1은 국회의원이고 화자 2는 하니예요', SPEAKERS)).toEqual([
+      { from: '화자 1', to: '국회의원' },
+      { from: '화자 2', to: '하니' },
+    ]);
+    // Positional labels keep working after a cluster has a real name
+    const named = [{ ...SPEAKERS[0], name: '국회의원', isNamed: true }, SPEAKERS[1]];
+    expect(parseSpeakerRenames('화자 1은 위원장', named)).toEqual([{ from: '화자 1', to: '위원장' }]);
+  });
+
+  it('does not mistake ordinary instructions for speaker renames', () => {
+    for (const text of [
+      '1번은 보류로 바꿔줘',
+      '1번 안건은 다음 주',
+      '화자 1은 반대했어',
+      '화자 1은 누구야',
+      '화자 1은 화자 2야',
+      '화자 9는 하니야',
+      '높은 분을 마주쳤어요야',
+    ]) {
+      expect(parseSpeakerRenames(text, SPEAKERS), text).toBeNull();
+    }
+  });
+
+  it('edits only the pinned item when targetItemId is given', async () => {
+    const items = [
+      makeItem('old', 10, '높은 분을 맞으셨어요, 예산 2억'),
+      makeItem('new', 50, '다시 맞으셨어요, 예산 2억'),
+    ];
+    const typo = await steer('맞으셨어요 아니고 마주쳤어요야', items, 'old');
+    expect(typo.affectedItemIds).toEqual(['old']);
+    expect(typo.items[0]).toMatchObject({ summary: '높은 분을 마주쳤어요, 예산 2억', provenance: 'human' });
+    expect(typo.items[1]).toBe(items[1]);
+    expect(typo.newGlossaryRules).toEqual([{ wrong: '맞으셨어요', right: '마주쳤어요' }]);
+
+    // A number corrected on one pinned bullet must not become a global replacement rule
+    const amount = await steer('2억 -> 3억', items, 'old');
+    expect(amount.items.map((i) => i.summary)).toEqual(['높은 분을 맞으셨어요, 예산 3억', items[1].summary]);
+    expect(amount.newGlossaryRules).toEqual([]);
+
+    const kind = await steer('할 일로 바꿔줘', items, 'old');
+    expect(kind.items.map((i) => i.kind)).toEqual(['action', 'point']);
+  });
+
+  it('requests a diagram only when enabled with enough items, and folds duplicate new bullets', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+      bodies.push(init.body);
+      const content = JSON.stringify({
+        upsertItems: [
+          { id: '', agenda: '추가 질의', kind: 'point', summary: '후속 조사 범위 논의' },
+          { id: '', agenda: '추가 질의', kind: 'point', summary: '후속 조사 범위 논의.' },
+        ],
+        mermaid: '```mermaid\nflowchart LR\n  A[질의] --> B[증언]\n```',
+      });
+      return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
+    });
+    const run = (currentItems: StructuredMinutesItem[], includeDiagram: boolean, text = '조사 범위를 논의합시다') =>
+      runProofreaderAndSynthesizerAgent({
+        currentItems,
+        recentUtterances: [makeUtt('u1', 40, text)],
+        currentAgenda: '추가 질의',
+        speakers: SPEAKERS,
+        glossary: [],
+        settings: DEFAULT_SETTINGS,
+        proxy: { ...NO_LLM, hasOpenRouter: true },
+        includeDiagram,
+      });
+    const three = [makeItem('a', 10, '인사 문제'), makeItem('b', 20, '회사 대응'), makeItem('c', 30, '제도 개선')];
+
+    const withDiagram = await run(three, true);
+    expect(withDiagram?.mermaid).toBe('flowchart LR\n  A[질의] --> B[증언]');
+    expect(withDiagram?.items).toHaveLength(4);
+    expect((await run(three, false))?.mermaid).toBeUndefined();
+    expect((await run(three.slice(0, 2), true))?.mermaid).toBeUndefined();
+    expect(bodies.map((b) => b.includes('CURRENT_DIAGRAM'))).toEqual([true, false, false]);
+
+    expect(await run(three, true, '그냥 그...')).toBeNull();
+    expect(bodies).toHaveLength(3);
+  });
+
+  it('keeps a question and its answer from different speakers as separate bullets', () => {
+    const items = synthesizeMinutesOffline({
+      currentItems: [],
+      newUtterances: [
+        makeUtt('q', 10, '그 내용이 라이브 방송에서 밝힌 내용입니까?', 0.9, 'sp-1'),
+        makeUtt('a', 14, '네, 아까 말씀드린 내용이 그대로입니다.', 0.9, 'sp-2'),
+      ],
+      currentAgenda: '추가 질의',
+      speakers: SPEAKERS,
+      glossary: [],
+    });
+    expect(items).toHaveLength(2);
+    expect(items.map((i) => i.speakers)).toEqual([['화자 1'], ['화자 2']]);
   });
 });

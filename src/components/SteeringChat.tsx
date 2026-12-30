@@ -10,6 +10,10 @@ interface SteeringChatProps {
   canUndo: boolean;
   onSend: (instruction: string) => void;
   onUndo: () => void;
+  pinnedItem?: { id: string; timestampSec: number; summary: string } | null;
+  onClearPin?: () => void;
+  autoDiagram?: boolean;
+  onToggleAutoDiagram?: () => void;
 }
 
 const QUICK_CHIPS = [
@@ -38,6 +42,10 @@ export function SteeringChat({
   canUndo,
   onSend,
   onUndo,
+  pinnedItem = null,
+  onClearPin,
+  autoDiagram = false,
+  onToggleAutoDiagram,
 }: SteeringChatProps) {
   const [text, setText] = useState('');
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -47,6 +55,12 @@ export function SteeringChat({
     const el = listRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages.length, isBusy, pendingCount]);
+
+  // A hidden pane cannot take focus, so also run when it opens with an item already pinned
+  const pinnedId = pinnedItem?.id;
+  useEffect(() => {
+    if (open && pinnedId) inputRef.current?.focus({ preventScroll: true });
+  }, [open, pinnedId]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -67,6 +81,17 @@ export function SteeringChat({
         <span className={`steer-status${isBusy ? ' busy' : ''}`} role="status">
           {isBusy ? '반영 중' : '준비됨'}
         </span>
+        {onToggleAutoDiagram && (
+          <button
+            type="button"
+            className="auto-pill"
+            aria-pressed={autoDiagram}
+            onClick={onToggleAutoDiagram}
+            title="회의가 진행되는 동안 구조도를 계속 갱신"
+          >
+            자동 구조도
+          </button>
+        )}
         {canUndo && (
           <button type="button" className="txt" onClick={onUndo}>
             되돌리기 <kbd>⌘Z</kbd>
@@ -80,6 +105,7 @@ export function SteeringChat({
             <p>AI가 실시간으로 회의록을 정리하고 오타를 검수합니다.</p>
             <p>틀리거나 놓친 부분만 편하게 지시해 주세요.</p>
             <ul>
+              <li>"화자 1은 국회의원, 화자 2는 하니야" (화자 이름 지정)</li>
               <li>"높은 분을 마주쳤어요야" (오타 원문 생략 가능)</li>
               <li>"멀리서 김팀장이 예산 2억 보류 반대했어"</li>
               <li>"이건 확정 아니고 보류로 바꿔줘"</li>
@@ -122,6 +148,28 @@ export function SteeringChat({
             </button>
           ))}
         </div>
+
+        {pinnedItem && (
+          <div className="steer-target">
+            <span className="steer-target-text" title={pinnedItem.summary}>
+              <b>대상</b> · <span className="mono">{formatTime(pinnedItem.timestampSec)}</span>{' '}
+              {pinnedItem.summary}
+            </span>
+            {onClearPin && (
+              <button
+                type="button"
+                className="steer-target-clear"
+                aria-label="조향 대상 해제"
+                onClick={() => {
+                  onClearPin();
+                  inputRef.current?.focus();
+                }}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        )}
 
         <form className="steer-form" onSubmit={submit}>
           <input

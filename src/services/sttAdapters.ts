@@ -103,6 +103,14 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
     return next;
   }
 
+  /**
+   * Silence/noise in Korean audio is hallucinated as short English ("Take it.",
+   * "Thank you."). Hangul-mixed text and longer English sentences pass through.
+   */
+  private isForeignNoise(text: string): boolean {
+    return this.settings.language === 'ko' && text.length <= 24 && !/[가-힣]/.test(text);
+  }
+
   async start({
     onEvent,
     onError,
@@ -213,9 +221,8 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
           if (!rawPartial || /^[\s,.;:!?]+$/.test(rawPartial) || /^(?:I|Uh|Um|Ah)[.,!?]?$/i.test(rawPartial)) {
             return;
           }
-          if (this.settings.language === 'ko' && !/[가-힣]/.test(rawPartial) && rawPartial.length <= 10) {
-            return;
-          }
+          // Same rule as finals: a partial whose final gets rejected would linger in the live bar
+          if (this.isForeignNoise(rawPartial)) return;
           onEvent({
             text: rawPartial,
             isFinal: false,
@@ -242,7 +249,7 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
         if (runs.length > 1) {
           for (const run of runs) {
             const text = run.texts.join(' ').trim();
-            if (!text) continue;
+            if (!text || this.isForeignNoise(text)) continue;
             onEvent({
               text,
               isFinal: true,
@@ -253,8 +260,10 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
             });
           }
         } else {
+          const text = data.transcript.trim();
+          if (this.isForeignNoise(text)) return;
           onEvent({
-            text: data.transcript.trim(),
+            text,
             isFinal: true,
             confidence: data.speaker_confidence ?? 0.92,
             speakerKey: this.mapSpeakerLabel(data.speaker_label),

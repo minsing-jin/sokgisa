@@ -3,6 +3,8 @@ import {
   applySteeringChatInstruction,
   mergeBackgroundAgentItems,
   mergeSteeringPatch,
+  renameItemSpeakers,
+  resolveSpeakerByLabel,
   runProofreaderAndSynthesizerAgent,
   synthesizeMinutesOffline,
 } from '../engine/agenticMinutes';
@@ -106,6 +108,8 @@ export function useMeetingSession() {
   const [isSteeringBusy, setIsSteeringBusy] = useState(false);
   const [flashedIds, setFlashedIds] = useState<string[]>([]);
   const [steerOpen, setSteerOpen] = useState(true);
+  const [pinnedItemId, setPinnedItemId] = useState<string | null>(null);
+  const [autoDiagram, setAutoDiagram] = useState(false);
 
   const [focusQuestion, setFocusQuestion] = useState<FocusQuestion | null>(null);
   const [abStats, setAbStats] = useState<Record<string, AbProviderStats>>({});
@@ -146,11 +150,13 @@ export function useMeetingSession() {
   const steeringEpochRef = useRef(0);
   const rollingSttRef = useRef('');
   const proofreadAbortRef = useRef<AbortController | null>(null);
-  const steeringQueueRef = useRef<string[]>([]);
+  const steeringQueueRef = useRef<Array<{ text: string; targetItemId: string | null }>>([]);
   const steeringRunningRef = useRef(false);
   const [steeringPendingCount, setSteeringPendingCount] = useState(0);
   const speakersRef = useRef(speakers);
   const proxyRef = useRef(proxyCaps);
+  const pinnedItemIdRef = useRef(pinnedItemId);
+  const autoDiagramRef = useRef(autoDiagram);
 
   useEffect(() => { elapsedRef.current = elapsedSec; }, [elapsedSec]);
   useEffect(() => { glossaryRef.current = glossary; }, [glossary]);
@@ -163,6 +169,8 @@ export function useMeetingSession() {
   useEffect(() => { structuredItemsRef.current = structuredItems; }, [structuredItems]);
   useEffect(() => { mermaidRef.current = mermaid; }, [mermaid]);
   useEffect(() => { utterancesRef.current = utterances; }, [utterances]);
+  useEffect(() => { pinnedItemIdRef.current = pinnedItemId; }, [pinnedItemId]);
+  useEffect(() => { autoDiagramRef.current = autoDiagram; }, [autoDiagram]);
 
   // Discover local dev server proxy capabilities (OpenAI / OpenRouter) without exposing secrets
   useEffect(() => {
@@ -227,19 +235,24 @@ export function useMeetingSession() {
     undoTimerRef.current = window.setTimeout(() => setUndoToast(null), 6000);
   }, []);
 
-  const undoLastEdit = useCallback(() => {
-    if (!undoToast) return;
+  /** Discards any in-flight Proofreader run so its stale snapshot cannot overwrite a human change. */
+  const invalidateProofreader = useCallback(() => {
     steeringEpochRef.current += 1;
     proofreadAbortRef.current?.abort();
     proofreadAbortRef.current = null;
     setIsSyncingAgent(false);
+  }, []);
+
+  const undoLastEdit = useCallback(() => {
+    if (!undoToast) return;
+    invalidateProofreader();
     setBlocks(undoToast.blocks);
     setLedger(undoToast.ledger);
     setSpeakers(undoToast.speakers);
     setStructuredItems(undoToast.structuredItems);
     setMermaid(undoToast.mermaid);
     setUndoToast(null);
-  }, [undoToast]);
+  }, [undoToast, invalidateProofreader]);
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettingsState((prev) => {
@@ -510,12 +523,18 @@ export function useMeetingSession() {
               settings,
               proxy: proxyRef.current,
               signal: controller.signal,
+              includeDiagram: autoDiagramRef.current,
+              currentMermaid: mermaidRef.current,
             }).then((res) => {
               if (proofreadAbortRef.current === controller) setIsSyncingAgent(false);
               if (!res || startedEpoch !== steeringEpochRef.current) return;
               setStructuredItems((latest) =>
                 mergeBackgroundAgentItems(latest, res.items, startedAtMs),
               );
+              if (res.mermaid && autoDiagramRef.current) {
+                mermaidRef.current = res.mermaid;
+                setMermaid(res.mermaid);
+              }
               if (res.newGlossaryRules.length > 0) {
                 let curGlossary = glossaryRef.current;
                 let curUtts = utterancesRef.current;
@@ -817,18 +836,29 @@ export function useMeetingSession() {
     [pushUndo, flashHighlight],
   );
 
+  /** Renames clusters and past minutes together. Refs update synchronously for the next queued instruction. */
+  const applySpeakerNames = useCallback((nameById: ReadonlyMap<string, string>) => {
+    const before = speakersRef.current;
+    const rename = (list: SpeakerCluster[]) =>
+      list.map((s) => {
+        const name = nameById.get(s.id);
+        return name ? { ...s, name, isNamed: true } : s;
+      });
+    speakersRef.current = rename(before);
+    setSpeakers(rename);
+    structuredItemsRef.current = renameItemSpeakers(structuredItemsRef.current, before, nameById);
+    setStructuredItems((prev) => renameItemSpeakers(prev, before, nameById));
+  }, []);
+
   const renameSpeakerCluster = useCallback(
     (speakerId: string, newName: string) => {
       const trimmed = newName.trim();
       if (!trimmed) return;
       pushUndo(`화자 이름 → ${trimmed}`);
-      setSpeakers((prev) =>
-        prev.map((s) =>
-          s.id === speakerId ? { ...s, name: trimmed, isNamed: true } : s,
-        ),
-      );
+      invalidateProofreader();
+      applySpeakerNames(new Map([[speakerId, trimmed]]));
     },
-    [pushUndo],
+    [pushUndo, invalidateProofreader, applySpeakerNames],
   );
 
   const applyDestructiveCommand = useCallback(
@@ -1165,34 +1195,40 @@ export function useMeetingSession() {
     setIsSteeringBusy(true);
     try {
       while (steeringQueueRef.current.length > 0) {
-        const clean = steeringQueueRef.current.shift()!;
+        const job = steeringQueueRef.current.shift()!;
         setSteeringPendingCount(steeringQueueRef.current.length);
 
-        steeringEpochRef.current += 1;
-        proofreadAbortRef.current?.abort();
-        proofreadAbortRef.current = null;
-        setIsSyncingAgent(false);
+        invalidateProofreader();
         pushUndo('Steering 반영');
 
+        const mermaidAtStart = mermaidRef.current;
         const patch = await applySteeringChatInstruction({
-          instruction: clean,
+          instruction: job.text,
+          targetItemId: job.targetItemId,
           currentItems: structuredItemsRef.current,
           recentUtterances: utterancesRef.current,
           currentAgenda: agendaRef.current,
           elapsedSec: elapsedRef.current,
           speakers: speakersRef.current,
           glossary: glossaryRef.current,
-          currentMermaid: mermaidRef.current,
+          currentMermaid: mermaidAtStart,
           settings,
           proxy: proxyRef.current,
         });
 
-        setStructuredItems((latest) => {
-          const merged = mergeSteeringPatch(latest, patch);
-          structuredItemsRef.current = merged;
-          return merged;
-        });
-        if (patch.mermaid) {
+        // A Proofreader run started while the Steering call was in flight predates this patch
+        invalidateProofreader();
+        structuredItemsRef.current = mergeSteeringPatch(structuredItemsRef.current, patch);
+        setStructuredItems((latest) => mergeSteeringPatch(latest, patch));
+        if (patch.speakerRenames) {
+          const nameById = new Map<string, string>();
+          for (const r of patch.speakerRenames) {
+            const sp = resolveSpeakerByLabel(r.from, speakersRef.current);
+            if (sp) nameById.set(sp.id, r.to);
+          }
+          applySpeakerNames(nameById);
+        }
+        if (patch.mermaid && patch.mermaid !== mermaidAtStart) {
           mermaidRef.current = patch.mermaid;
           setMermaid(patch.mermaid);
         }
@@ -1229,27 +1265,30 @@ export function useMeetingSession() {
       setSteeringPendingCount(0);
       setIsSteeringBusy(false);
     }
-  }, [settings, pushUndo, flashItemIds]);
+  }, [settings, pushUndo, flashItemIds, invalidateProofreader, applySpeakerNames]);
 
   const sendSteeringInstruction = useCallback(
-    async (instruction: string) => {
+    async (instruction: string, targetItemId?: string | null) => {
       const clean = instruction.trim();
       if (!clean) return;
-      steeringEpochRef.current += 1;
-      proofreadAbortRef.current?.abort();
-      proofreadAbortRef.current = null;
-      setIsSyncingAgent(false);
+      invalidateProofreader();
 
       const ts = Math.floor(elapsedRef.current);
       setSteeringMessages((prev) => [
         ...prev,
         { id: `sm-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, role: 'user', text: clean, timestampSec: ts },
       ]);
-      steeringQueueRef.current.push(clean);
+      // Omitted target falls back to the current pin; explicit null steers the whole minutes
+      steeringQueueRef.current.push({
+        text: clean,
+        targetItemId: targetItemId === undefined ? pinnedItemIdRef.current : targetItemId,
+      });
+      pinnedItemIdRef.current = null;
+      setPinnedItemId(null);
       setSteeringPendingCount(steeringQueueRef.current.length);
       await drainSteeringQueue();
     },
-    [drainSteeringQueue],
+    [drainSteeringQueue, invalidateProofreader],
   );
 
   const confirmVerifyCard = useCallback((id: string, editedText?: string) => {
@@ -1274,6 +1313,7 @@ export function useMeetingSession() {
     proofreadAbortRef.current = null;
     steeringQueueRef.current = [];
     setSteeringPendingCount(0);
+    setPinnedItemId(null);
     steeringEpochRef.current += 1;
     if (timerRef.current !== null) window.clearInterval(timerRef.current);
     if (synthTimerRef.current !== null) window.clearTimeout(synthTimerRef.current);
@@ -1371,6 +1411,10 @@ export function useMeetingSession() {
     steerOpen,
     setSteerOpen,
     sendSteeringInstruction,
+    pinnedItemId,
+    setPinnedItemId,
+    autoDiagram,
+    setAutoDiagram,
     editBlockInline,
     acceptPendingRevision,
     playSnippetAt,

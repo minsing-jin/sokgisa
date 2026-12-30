@@ -17,6 +17,10 @@ interface LiveMinutesViewProps {
   errorMessage: string | null;
   onTitleChange: (title: string) => void;
   onPlayAt: (sec: number) => void;
+  pinnedItemId?: string | null;
+  onPinItem?: (id: string | null) => void;
+  autoDiagram?: boolean;
+  onToggleAutoDiagram?: () => void;
 }
 
 /** Evidence lines arrive as "[00:14] 화자: 발언", "[00:14 / 14s] 화자: 발언" or "[Steering] 지시". */
@@ -54,6 +58,10 @@ export function LiveMinutesView({
   errorMessage,
   onTitleChange,
   onPlayAt,
+  pinnedItemId = null,
+  onPinItem,
+  autoDiagram = false,
+  onToggleAutoDiagram,
 }: LiveMinutesViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const flashSet = new Set(flashedIds);
@@ -79,11 +87,12 @@ export function LiveMinutesView({
   const renderItem = (item: StructuredMinutesItem) => {
     const isExpanded = expandedId === item.id;
     const isFlashed = flashSet.has(item.id);
+    const isPinned = pinnedItemId === item.id;
 
     return (
       <div
         key={item.id}
-        className={`m-item${isFlashed ? ' flash' : ''}${isExpanded ? ' expanded' : ''}`}
+        className={`m-item${isFlashed ? ' flash' : ''}${isExpanded ? ' expanded' : ''}${isPinned ? ' pinned' : ''}`}
       >
         <button
           type="button"
@@ -139,6 +148,18 @@ export function LiveMinutesView({
             </div>
           )}
         </div>
+
+        {onPinItem && (
+          <button
+            type="button"
+            className="m-pin"
+            aria-pressed={isPinned}
+            onClick={() => onPinItem(isPinned ? null : item.id)}
+            title={isPinned ? '조향 대상 해제' : '다음 지시를 이 항목에 적용'}
+          >
+            이 항목 조향
+          </button>
+        )}
       </div>
     );
   };
@@ -179,6 +200,19 @@ export function LiveMinutesView({
         {/* Live Rendered Mermaid Diagram on the Left Canvas (auto-updated via Steering Chat) */}
         {mermaid && (
           <section className="m-sec m-sec-diagram">
+            {onToggleAutoDiagram && (
+              <div className="m-diagram-tools">
+                <button
+                  type="button"
+                  className="auto-pill"
+                  aria-pressed={autoDiagram}
+                  onClick={onToggleAutoDiagram}
+                  title="회의가 진행되는 동안 구조도를 계속 갱신"
+                >
+                  자동 구조도
+                </button>
+              </div>
+            )}
             <MermaidDiagram code={mermaid} />
           </section>
         )}

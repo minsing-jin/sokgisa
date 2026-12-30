@@ -197,6 +197,13 @@ export function App() {
             isSyncingAgent={s.isSyncingAgent}
             flashedIds={s.flashedIds}
             errorMessage={s.errorMessage}
+            pinnedItemId={s.pinnedItemId}
+            onPinItem={(id) => {
+              s.setPinnedItemId(id);
+              if (id && !s.steerOpen) s.setSteerOpen(true);
+            }}
+            autoDiagram={s.autoDiagram}
+            onToggleAutoDiagram={() => s.setAutoDiagram(!s.autoDiagram)}
             onTitleChange={s.setTitle}
             onPlayAt={(sec) => void s.playSnippetAt(sec)}
           />
@@ -206,7 +213,18 @@ export function App() {
             isBusy={s.isSteeringBusy}
             pendingCount={s.steeringPendingCount}
             canUndo={Boolean(s.undoToast)}
-            onSend={(inst) => void s.sendSteeringInstruction(inst)}
+            pinnedItem={(() => {
+              const item = s.pinnedItemId
+                ? s.structuredItems.find((i) => i.id === s.pinnedItemId)
+                : undefined;
+              return item
+                ? { id: item.id, timestampSec: item.timestampSec, summary: item.summary }
+                : null;
+            })()}
+            onClearPin={() => s.setPinnedItemId(null)}
+            autoDiagram={s.autoDiagram}
+            onToggleAutoDiagram={() => s.setAutoDiagram(!s.autoDiagram)}
+            onSend={(inst) => void s.sendSteeringInstruction(inst, s.pinnedItemId)}
             onUndo={s.undoLastEdit}
           />
         </div>
