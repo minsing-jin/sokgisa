@@ -517,7 +517,7 @@ export async function applySteeringChatInstruction(params: {
                 '- IMPLICIT TYPO CORRECTION: The user will often give ONLY the correct phrase without quoting the misheard text (e.g. "높은 분을 마주쳤어요야" or "마주쳤어요"). Infer which phonetically/contextually broken span in CURRENT_MINUTES or RECENT_RAW_TRANSCRIPT they are correcting, replace it in the matching bullet, lock that bullet as human-steered, and emit the inferred {wrong, right} pair in glossaryFixes!',
                 '- If the user supplies unheard/distant speech or a decision -> ADD or UPDATE a bullet and mark it human-locked.',
                 '- If the user asks to remove/prune fluff -> put those item ids in deleteIds.',
-                '- If the user asks for an architecture/flow diagram or Mermaid -> generate clean Mermaid code in "mermaid" (without ``` fences).',
+                '- If the user asks for an architecture/flow diagram or Mermaid -> generate compact horizontal "flowchart LR" Mermaid code (3-5 concise nodes, <=14 chars each, clean arrow labels, NO ``` fences) in "mermaid".',
                 'Reply in the SAME language as the user instruction with a super concise 1-line confirmation (e.g. "✓ 증언 수정 + 용어집 반영").',
                 'Return ONLY valid JSON:',
                 '{',

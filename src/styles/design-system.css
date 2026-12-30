@@ -787,7 +787,7 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--ghost); margi
 
 .undo-pill {
   position: fixed;
-  right: var(--s-5);
+  left: var(--s-5);
   bottom: var(--s-5);
   z-index: 28;
   display: flex;
@@ -934,18 +934,63 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--ghost); margi
   line-height: 1.6;
   color: var(--muted);
 }
-.m-tail-text { font-size: var(--fs-body); line-height: 1.7; color: var(--ghost); padding-top: 4px; }
-.mermaid-box {
+.m-tail {
+  padding: var(--s-2) 0;
+  border-top: 1px dashed var(--hair);
+  margin-top: var(--s-4);
+}
+.m-tail-text { font-size: var(--fs-body); line-height: 1.7; color: var(--muted); padding-top: 4px; }
+.m-tail-badge {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+.live-pulse {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-top: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.mermaid-card {
   margin: 0 0 0 calc(var(--gutter) + var(--mark));
   padding: var(--s-4);
+  border: 1px solid var(--hair);
   border-radius: var(--r-md);
   background: var(--surface);
+}
+.sheet .mermaid-card { margin-left: 0; }
+.mermaid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--s-3);
+}
+.mermaid-tag {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+.mermaid-svg-wrap { overflow-x: auto; padding: 4px 0; }
+.mermaid-box {
+  margin: 0;
+  padding: var(--s-3);
+  border-radius: var(--r-sm);
+  background: var(--raised);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.6;
   overflow-x: auto;
 }
-
 .steer-pane {
   display: none;
   flex-direction: column;
@@ -991,6 +1036,22 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--ghost); margi
 .steer-msg.user .steer-bubble { background: var(--accent); color: #fff; }
 .steer-msg.agent .steer-bubble { background: var(--raised); color: var(--ink); }
 .steer-bubble.busy { color: var(--ghost); }
+.steer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: var(--s-2) var(--s-4) 0;
+}
+.steer-chip {
+  padding: 4px 9px;
+  border: 1px solid var(--hair);
+  border-radius: 999px;
+  background: var(--raised);
+  font-size: 11.5px;
+  color: var(--muted);
+  transition: border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.steer-chip:hover { border-color: var(--accent); color: var(--accent); }
 .steer-form {
   display: flex;
   align-items: center;

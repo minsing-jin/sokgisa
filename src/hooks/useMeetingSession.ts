@@ -620,7 +620,7 @@ export function useMeetingSession() {
 
       if (!audioRef.current) audioRef.current = new LocalAudioSession();
       if (source instanceof File) {
-        setTitle(source.name.replace(/\.[^.]+$/, ''));
+        setTitle((prev) => (prev.trim() === '' || prev === '회의록' ? source.name.replace(/\.[^.]+$/, '') : prev));
       }
 
       try {

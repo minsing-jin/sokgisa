@@ -83,6 +83,23 @@ export function SteeringChat({
         )}
       </div>
 
+      <div className="steer-chips" aria-label="빠른 조향">
+        {[
+          { label: '구조도 그려줘', text: '지금까지 논의된 핵심 흐름을 Mermaid 구조도로 그려줘' },
+          { label: '핵심 압축', text: '중복된 말은 합치고 핵심 요점만 간결하게 정리해줘' },
+          { label: '방금 건 보류', text: '방금 안건은 확정 말고 보류로 표시해줘' },
+        ].map((chip) => (
+          <button
+            key={chip.label}
+            type="button"
+            className="steer-chip"
+            onClick={() => onSend(chip.text)}
+          >
+            {chip.label}
+          </button>
+        ))}
+      </div>
+
       <form className="steer-form" onSubmit={submit}>
         <input
           ref={inputRef}

@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import type { StructuredMinutesItem } from '../types/meeting';
 import { formatTime } from '../types/meeting';
+import { MermaidDiagram } from './MermaidDiagram';
 import { ProvenanceGlyph } from './ProvenanceGlyph';
-
 interface LiveMinutesViewProps {
   title: string;
   items: StructuredMinutesItem[];
@@ -37,11 +37,12 @@ export function LiveMinutesView({
 
   const decisions = items.filter((i) => i.kind === 'decision');
   const actions = items.filter((i) => i.kind === 'action');
+  const discussionItems = items.filter((i) => i.kind === 'point');
 
-  // Group all items by agenda in arrival order
+  // Group discussion points by agenda in arrival order (avoid duplicating pinned decisions/actions)
   const agendaOrder: string[] = [];
   const byAgenda = new Map<string, StructuredMinutesItem[]>();
-  for (const item of items) {
+  for (const item of discussionItems) {
     const key = item.agenda || '주요 논의';
     if (!byAgenda.has(key)) {
       agendaOrder.push(key);
@@ -49,7 +50,6 @@ export function LiveMinutesView({
     }
     byAgenda.get(key)!.push(item);
   }
-
   const renderItem = (item: StructuredMinutesItem) => {
     const isExpanded = expandedId === item.id;
     const isFlashed = flashSet.has(item.id);
@@ -139,30 +139,28 @@ export function LiveMinutesView({
           </section>
         ))}
 
-        {/* Future-ready Mermaid Diagram Slot (populated via Steering Chat) */}
+        {/* Live Rendered Mermaid Diagram on the Left Canvas (auto-updated via Steering Chat) */}
         {mermaid && (
-          <section className="m-sec">
+          <section className="m-sec m-sec-diagram">
             <div className="topic-rule" />
-            <h3 className="m-sec-label">구조도 (Mermaid)</h3>
-            <pre className="mermaid-box">
-              <code>{mermaid}</code>
-            </pre>
+            <MermaidDiagram code={mermaid} />
           </section>
         )}
-
-        {/* Quiet live listening tail */}
+        {/* Quiet live STT stream strip (always visible below structured minutes while recording) */}
         {(isRecording || interimText) && (
           <div className="m-tail">
             <span className="ts mono">{formatTime(elapsedSec)}</span>
-            <span className="mark" />
+            <span className="mark">
+              <i className="live-pulse" aria-hidden="true" />
+            </span>
             <div className="m-tail-text">
+              <span className="m-tail-badge">실시간 STT</span>
               {activeSpeakerName && <span className="spk-runin">{activeSpeakerName}</span>}
-              <span>{interimText || '듣고 있습니다'}</span>
+              <span>{interimText || '음성을 실시간으로 받아적고 있습니다…'}</span>
               <span className="tail-caret" aria-hidden="true" />
             </div>
           </div>
         )}
-
         {!isRecording && items.length === 0 && (
           <p className="agentic-empty">
             오른쪽 위 <b>녹음</b>을 누르거나, 설정에서 오디오 파일을 올려 시작하세요. AI가 말소리를 실시간 회의록으로 정리하고, 오른쪽 채팅으로 바로 조향할 수 있습니다.

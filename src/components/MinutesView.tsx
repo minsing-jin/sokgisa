@@ -3,8 +3,8 @@ import { exportStructuredMinutesMarkdown } from '../engine/agenticMinutes';
 import { exportLivingMinutesMarkdown } from '../engine/livingMinutes';
 import type { MinutesBlock, MinutesDocument } from '../types/meeting';
 import { formatTime } from '../types/meeting';
+import { MermaidDiagram } from './MermaidDiagram';
 import { ProvenanceGlyph } from './ProvenanceGlyph';
-
 interface MinutesViewProps {
   active: boolean;
   doc: MinutesDocument | null;
@@ -144,9 +144,12 @@ export function MinutesView({
               {(() => {
                 const decisions = doc.structuredItems.filter((i) => i.kind === 'decision');
                 const actions = doc.structuredItems.filter((i) => i.kind === 'action');
+                const discussionItems = groupByAgenda
+                  ? doc.structuredItems.filter((i) => i.kind === 'point')
+                  : doc.structuredItems;
                 const agendaOrder: string[] = [];
                 const byAgenda = new Map<string, typeof doc.structuredItems>();
-                for (const item of doc.structuredItems) {
+                for (const item of discussionItems) {
                   const key = item.agenda || '주요 논의';
                   if (!byAgenda.has(key)) {
                     agendaOrder.push(key);
@@ -227,10 +230,7 @@ export function MinutesView({
                         <span className="mark" />
                         <div className="text">
                           <div className="topic-rule" />
-                          <h2 className="sec-label" style={{ marginBottom: 8 }}>구조도 (Mermaid)</h2>
-                          <pre className="mermaid-box">
-                            <code>{doc.mermaid}</code>
-                          </pre>
+                          <MermaidDiagram code={doc.mermaid} />
                         </div>
                         <span className="rev" />
                         <span className="ledger" />
