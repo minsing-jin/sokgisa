@@ -216,7 +216,6 @@ export function App() {
               if (id && !s.steerOpen) s.setSteerOpen(true);
             }}
             autoDiagram={s.autoDiagram}
-            onToggleAutoDiagram={() => s.setAutoDiagram(!s.autoDiagram)}
             onTitleChange={s.setTitle}
             onPlayAt={(sec) => void s.playSnippetAt(sec)}
           />

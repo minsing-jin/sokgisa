@@ -101,7 +101,7 @@ const EDGE_FONT = 11;
 const PAD = 20;
 const DETOUR_ROOM = 40;
 /** Below this scale labels stop being readable, so the wrapper scrolls instead of shrinking further. */
-const MIN_SCALE = 0.76;
+const MIN_SCALE = 0.68;
 
 /** Estimated advance width: CJK glyphs are near full-em, Latin/digits a little over half. */
 function textWidth(text: string, fontSize: number): number {

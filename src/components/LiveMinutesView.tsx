@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { StructuredMinutesItem } from '../types/meeting';
 import { formatTime } from '../types/meeting';
 import { MermaidDiagram } from './MermaidDiagram';
@@ -20,7 +20,6 @@ interface LiveMinutesViewProps {
   pinnedItemId?: string | null;
   onPinItem?: (id: string | null) => void;
   autoDiagram?: boolean;
-  onToggleAutoDiagram?: () => void;
 }
 
 /** Evidence lines arrive as "[00:14] 화자: 발언", "[00:14 / 14s] 화자: 발언" or "[Steering] 지시". */
@@ -61,11 +60,20 @@ export function LiveMinutesView({
   pinnedItemId = null,
   onPinItem,
   autoDiagram = false,
-  onToggleAutoDiagram,
 }: LiveMinutesViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [tailCollapsed, setTailCollapsed] = useState(false);
   const flashSet = new Set(flashedIds);
+  const diagramRef = useRef<HTMLElement>(null);
+  const hadDiagram = useRef(false);
+
+  // Bring a requested diagram into view; automatic refreshes must not steal the reader's scroll
+  useEffect(() => {
+    if (mermaid && (!hadDiagram.current || !autoDiagram)) {
+      diagramRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    hadDiagram.current = Boolean(mermaid);
+  }, [mermaid]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const decisions = items.filter((i) => i.kind === 'decision');
   const actions = items.filter((i) => i.kind === 'action');
@@ -190,6 +198,13 @@ export function LiveMinutesView({
           </section>
         )}
 
+        {/* Live Rendered Mermaid Diagram on the Left Canvas — above the agendas so new bullets never push it off screen */}
+        {mermaid && (
+          <section ref={diagramRef} className="m-sec m-sec-diagram">
+            <MermaidDiagram code={mermaid} />
+          </section>
+        )}
+
         {/* Agenda-grouped Live Structured Minutes */}
         {agendaOrder.map((agenda) => (
           <section className="m-sec" key={agenda}>
@@ -197,26 +212,6 @@ export function LiveMinutesView({
             {(byAgenda.get(agenda) ?? []).map(renderItem)}
           </section>
         ))}
-
-        {/* Live Rendered Mermaid Diagram on the Left Canvas (auto-updated via Steering Chat) */}
-        {mermaid && (
-          <section className="m-sec m-sec-diagram">
-            {onToggleAutoDiagram && (
-              <div className="m-diagram-tools">
-                <button
-                  type="button"
-                  className="auto-pill"
-                  aria-pressed={autoDiagram}
-                  onClick={onToggleAutoDiagram}
-                  title="회의가 진행되는 동안 구조도를 계속 갱신"
-                >
-                  자동 구조도
-                </button>
-              </div>
-            )}
-            <MermaidDiagram code={mermaid} />
-          </section>
-        )}
 
         {!isRecording && items.length === 0 && (
           <p className="agentic-empty">
