@@ -5,3 +5,7 @@ dist
 .env
 public/demo/
 .env.*
+.dev.vars
+.wrangler/
+worker-configuration.d.ts
+demo/

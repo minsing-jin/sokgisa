@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>속기사 코파일럿 — 회의 중에 바로 고치는 회의록</title>
+    <meta name="description" content="AI가 실시간으로 회의록을 정리하고, 잘못 들은 부분은 채팅 한 줄로 바로잡는 오픈소스 속기 보조 도구." />
+    <style>
+      :root { color-scheme: light; --paper: #f7f8fa; --raised: #fff; --ink: #0f172a; --muted: #475569; --hair: #e2e8f0; --accent: #2563eb; --accent-tint: #eff4ff; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--paper); color: var(--ink); line-height: 1.65; word-break: keep-all;
+        font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+      main { max-width: 760px; margin: 0 auto; padding: 64px 20px 80px; }
+      h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.3; margin: 0 0 16px; }
+      h2 { font-size: 19px; margin: 56px 0 16px; }
+      p { margin: 0 0 12px; color: var(--muted); }
+      a { color: var(--accent); }
+      .cta { display: inline-block; margin-top: 12px; padding: 10px 20px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; text-decoration: none; }
+      .say { display: block; margin: 8px 0; padding: 12px 16px; border: 1px solid var(--hair); border-radius: 12px; background: var(--raised); color: var(--ink); }
+      .say small { display: block; color: var(--muted); }
+      table { width: 100%; border-collapse: collapse; background: var(--raised); border: 1px solid var(--hair); }
+      th, td { padding: 10px 12px; border-bottom: 1px solid var(--hair); text-align: left; font-size: 14px; }
+      th { background: var(--accent-tint); }
+      footer { margin-top: 56px; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>받아쓰기는 AI가,<br />바로잡기는 한 줄로.</h1>
+      <p>
+        멀리서 한 말, 겹친 말, 뜻이 뒤집힌 오인식은 AI 혼자 해결하지 못합니다. 회의를 듣고 있는 사람이 채팅으로 한 줄
+        알려주면 회의록에 바로 반영합니다. 회의에 봇이 들어오지 않습니다.
+      </p>
+      <a class="cta" href="/">지금 써보기</a>
+
+      <h2>회의 중에 이렇게 말합니다</h2>
+      <span class="say">"높은 분을 마주쳤어요야"<small>발음이 비슷하게 잘못 적힌 곳을 찾아 고칩니다.</small></span>
+      <span class="say">"화자 1은 국회의원, 화자 2는 하니야"<small>지난 회의록과 앞으로의 발화에 이름이 붙습니다.</small></span>
+      <span class="say">"멀리서 김팀장이 예산 2억 보류에 반대했어"<small>마이크가 놓친 발언을 직접 확정해 넣습니다.</small></span>
+      <span class="say">"지금 논의한 구조를 그려줘"<small>회의록 안에 구조도를 만듭니다.</small></span>
+
+      <h2>요금</h2>
+      <table>
+        <thead><tr><th>플랜</th><th>가격</th><th>받아쓰기 시간</th></tr></thead>
+        <tbody>
+          <tr><td>내 API 키 (BYOK)</td><td>무료</td><td>제한 없음 · 제공사 요금은 본인 부담</td></tr>
+          <tr><td>체험</td><td>무료 1회</td><td>30분</td></tr>
+          <tr><td>Starter</td><td>월 9,900원</td><td>월 5시간</td></tr>
+          <tr><td>Pro</td><td>월 19,900원</td><td>월 12시간</td></tr>
+          <tr><td>Studio</td><td>월 39,900원</td><td>월 30시간</td></tr>
+          <tr><td>충전팩</td><td>5,900원 (1회)</td><td>3시간</td></tr>
+        </tbody>
+      </table>
+      <p>구독은 언제든 해지할 수 있습니다. 내 키로 쓰는 방식(BYOK)은 계속 무료로 둡니다.</p>
+
+      <h2>데이터는 어디로 가나</h2>
+      <p>
+        음성은 받아쓰기를 위해 AssemblyAI로, 회의록 정리를 위한 글은 언어 모델 제공사로 전송됩니다. 플랜 쿼타를 쓰면 이
+        서비스의 서버를 거치며, 서버에는 남은 시간과 사용 시간만 저장하고 음성과 회의록은 저장하지 않습니다.
+      </p>
+
+      <footer>
+        <p>
+          MIT 라이선스 오픈소스입니다. 직접 설치해 쓸 수 있습니다:
+          <a href="https://github.com/minsing-jin/sokgisa">github.com/minsing-jin/sokgisa</a>
+        </p>
+      </footer>
+    </main>
+  </body>
+</html>

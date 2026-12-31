@@ -8,6 +8,9 @@ import {
   renameItemSpeakers,
   runProofreaderAndSynthesizerAgent,
   synthesizeMinutesOffline,
+  applyPendingCorrections,
+  stripSpeakerPrefix,
+  createPendingCorrection,
 } from './agenticMinutes';
 import { parseComposerInput, parsePreFlightPaste } from './composerParser';
 import { addOrUpdateGlossaryRule, applyGlossaryToText, detectFlaggedSpans } from './glossary';
@@ -883,5 +886,53 @@ describe('LLM gateway compatibility (myproxy)', () => {
     });
     expect(items).toHaveLength(2);
     expect(items[0]).toEqual(verified);
+  });
+});
+
+describe('pending bare corrections', () => {
+  const bullet = (id: string, summary: string, updatedAtMs: number): StructuredMinutesItem => ({
+    id,
+    agenda: '주요 논의',
+    kind: 'point',
+    summary,
+    speakers: ['화자 1'],
+    timestampSec: 0,
+    rawEvidence: summary,
+    provenance: 'ai',
+    updatedAtMs,
+  });
+  const pending = [createPendingCorrection('높은 분을 마주쳤어요야', 1_000)];
+  const older = bullet('old', '높은 불에 많이 맞으셨어요', 500);
+
+  it('waits for new speech and never rewrites bullets that predate the instruction', () => {
+    const res = applyPendingCorrections(pending, [older], undefined, 2_000);
+    expect(res.patches).toEqual([]);
+    expect(res.remaining).toEqual(pending);
+  });
+
+  it('applies to the phrase once it lands, and only there', () => {
+    const fresh = bullet('new', '높은 불에 많이 맞으셨어요', 3_000);
+    const res = applyPendingCorrections(pending, [older, fresh], undefined, 3_000);
+    expect(res.patches.flatMap((p) => p.affectedItemIds)).toEqual(['new']);
+    expect(res.patches[0].items[0].summary).toContain('높은 분을 마주쳤어요');
+    expect(res.patches[0].items[0].provenance).toBe('human');
+    expect(res.remaining).toEqual([]);
+  });
+
+  it('drops the request when the speech arrives already correct or too late', () => {
+    const right = bullet('new', '복도에서 높은 분을 마주쳤어요', 3_000);
+    expect(applyPendingCorrections(pending, [right], undefined, 3_000)).toEqual({ patches: [], remaining: [] });
+    expect(applyPendingCorrections(pending, [older], undefined, 60_000)).toEqual({ patches: [], remaining: [] });
+  });
+});
+
+describe('speaker prefix in model bullets', () => {
+  const speakers = [{ id: 's1', key: 1, name: '국회의원', isNamed: true }];
+
+  it('drops a prefix that repeats the speaker tag and keeps other colons', () => {
+    expect(stripSpeakerPrefix('국회의원: 보충 여부 질의', speakers)).toBe('보충 여부 질의');
+    expect(stripSpeakerPrefix('화자 2 · 국회의원: 질의', speakers)).toBe('질의');
+    expect(stripSpeakerPrefix('참고인: 방송에서 언급', speakers)).toBe('참고인: 방송에서 언급');
+    expect(stripSpeakerPrefix('일정은 10:30 시작', speakers)).toBe('일정은 10:30 시작');
   });
 });

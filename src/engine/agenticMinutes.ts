@@ -467,7 +467,7 @@ export async function runProofreaderAndSynthesizerAgent(params: {
     const nextItems = [...params.currentItems];
 
     for (const u of parsed.upsertItems ?? []) {
-      const summary = u.summary?.trim();
+      const summary = stripSpeakerPrefix(u.summary?.trim() ?? '', params.speakers);
       if (!summary) continue;
       const kind: MinutesItemKind =
         u.kind === 'decision' || u.kind === 'action' ? u.kind : 'point';
@@ -525,6 +525,15 @@ export async function runProofreaderAndSynthesizerAgent(params: {
   } catch {
     return null;
   }
+}
+
+/** The bullet already shows its speaker tag, so a leading "이름:" from the model would print it twice. */
+export function stripSpeakerPrefix(summary: string, speakers: SpeakerCluster[]): string {
+  const prefix = summary.match(/^([^:：]{1,20})[:：]\s*/);
+  if (!prefix) return summary;
+  const known = new Set(speakers.map((s) => s.name.replace(/\s/g, '')));
+  const named = prefix[1].split(/[·,]/).map((n) => n.replace(/\s/g, ''));
+  return named.every((n) => known.has(n) || /^화자\d+$/.test(n)) ? summary.slice(prefix[0].length) : summary;
 }
 
 /** Returns a usable flowchart only when it differs from the current one. */
@@ -702,6 +711,54 @@ function stripCorrectionEnding(instruction: string): string | null {
   if (!m) return null;
   const right = m[1].replace(/^['"`]|['"`]$/g, '').trim();
   return right.length >= 2 && right.split(/\s+/).length <= 6 ? right : null;
+}
+
+/** True for "X야" style corrections that name only the right wording. */
+export function isBareCorrection(instruction: string): boolean {
+  return stripCorrectionEnding(instruction.trim()) !== null;
+}
+
+/** A bare correction typed while its phrase was still being spoken. */
+export interface PendingCorrection {
+  text: string;
+  createdAtMs: number;
+  expiresAt: number;
+}
+
+const PENDING_CORRECTION_TTL_MS = 30_000;
+
+export function createPendingCorrection(text: string, nowMs: number): PendingCorrection {
+  return { text, createdAtMs: nowMs, expiresAt: nowMs + PENDING_CORRECTION_TTL_MS };
+}
+
+/**
+ * Applies waiting corrections to bullets written or extended after they were typed.
+ * Older bullets are excluded: they already failed to match and must not be rewritten later.
+ */
+export function applyPendingCorrections(
+  pending: PendingCorrection[],
+  items: StructuredMinutesItem[],
+  currentMermaid: string | undefined,
+  nowMs: number,
+): { patches: SteeringPatchResult[]; remaining: PendingCorrection[] } {
+  const patches: SteeringPatchResult[] = [];
+  const remaining: PendingCorrection[] = [];
+  let current = items;
+  for (const p of pending) {
+    if (nowMs > p.expiresAt) continue;
+    const fresh = current.filter((i) => i.updatedAtMs >= p.createdAtMs);
+    const right = stripCorrectionEnding(p.text.trim());
+    // The phrase arrived already correct: nothing left to fix
+    if (right && fresh.some((i) => i.summary.includes(right))) continue;
+    const patch = fresh.length > 0 ? tryLocalTypoPatch(p.text, fresh, currentMermaid, nowMs, 0.5) : null;
+    if (!patch) {
+      remaining.push(p);
+      continue;
+    }
+    patches.push(patch);
+    current = mergeSteeringPatch(current, patch);
+  }
+  return { patches, remaining };
 }
 
 /** 0ms reclassification of the pinned bullet ("할 일로 바꿔줘", "이거 결정으로"). */

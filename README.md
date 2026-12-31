@@ -44,6 +44,34 @@ bun run test
 bun run build
 ```
 
+## 호스팅 (Cloudflare Workers)
+
+**내 API 키를 넣는 방식(BYOK)은 영구 무료입니다.** 호스팅 버전의 유료 플랜은 서버 키를 쓰는 사람만 대상입니다.
+
+로컬에서 배포본과 같은 런타임으로 실행:
+
+```bash
+# .dev.vars (커밋 금지)
+# ASSEMBLYAI_API_KEY=...
+# MYPROXY_API_KEY=...
+# PADDLE_WEBHOOK_SECRET=...
+bun run build
+bunx wrangler dev --port 8787   # http://127.0.0.1:8787  (소개 페이지: /about.html)
+```
+
+배포:
+
+```bash
+bunx wrangler secret put ASSEMBLYAI_API_KEY
+bunx wrangler secret put MYPROXY_API_KEY
+bunx wrangler secret put PADDLE_WEBHOOK_SECRET
+bunx vite build && bunx wrangler deploy
+```
+
+결제(Paddle)는 `wrangler.jsonc` 의 `PADDLE_CLIENT_TOKEN`, `PADDLE_PRICE_*`, `PADDLE_PORTAL_URL` 에 샌드박스 값을 넣으면 켜집니다.
+웹훅 주소는 `/api/paddle/webhook`, 이벤트는 `transaction.completed` 와 `subscription.canceled` 입니다.
+각 가격은 Paddle 에서 최대 수량 1로 만드는 것을 권장합니다.
+
 ## 라이선스
 
 [MIT](./LICENSE)

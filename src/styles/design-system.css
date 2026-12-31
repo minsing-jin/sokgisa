@@ -144,6 +144,91 @@ kbd { font-family: var(--font-mono); font-size: 11px; color: var(--subtle); marg
 }
 .bar-right { display: flex; align-items: center; gap: var(--s-1); flex-shrink: 0; }
 .bar-right .end { margin-left: var(--s-2); }
+.quota-chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--hair);
+  border-radius: var(--r-pill);
+  background: var(--raised);
+  font-size: var(--fs-meta);
+  color: var(--muted);
+}
+.quota-chip:hover { border-color: var(--accent-line); color: var(--accent); }
+.quota-chip.low { border-color: var(--flag); color: var(--flag); }
+
+.plans-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: var(--s-5);
+  background: rgba(15, 23, 42, 0.32);
+}
+.plans-sheet {
+  width: min(880px, 100%);
+  max-height: calc(100vh - 2 * var(--s-5));
+  overflow-y: auto;
+  padding: var(--s-6);
+  border-radius: var(--r-md);
+  background: var(--raised);
+  box-shadow: var(--shadow-float);
+}
+.plans-head { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--s-4); }
+.plans-head h2 { margin: 0 0 var(--s-1); font-size: var(--fs-topic); color: var(--ink); }
+.plans-head p { margin: 0; font-size: var(--fs-ui); color: var(--muted); }
+.plans-balance {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-3);
+  margin: var(--s-5) 0;
+  padding: var(--s-3) var(--s-4);
+  border-radius: var(--r-sm);
+  background: var(--accent-tint);
+  font-size: var(--fs-ui);
+  color: var(--muted);
+}
+.plans-balance b { font-size: var(--fs-topic); color: var(--accent-strong); }
+.plans-plan { padding: 0 8px; border-radius: var(--r-pill); background: var(--raised); color: var(--ink); }
+.plans-renew { margin-left: auto; }
+.plans-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s-3); }
+.plan-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding: var(--s-4);
+  border: 1px solid var(--hair);
+  border-radius: var(--r-md);
+}
+.plan-card.featured { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.plan-card h3 { margin: 0; font-size: var(--fs-body); color: var(--ink); }
+.plan-price { margin: 0; color: var(--muted); font-size: var(--fs-ui); }
+.plan-price b { font-size: 22px; color: var(--ink); }
+.plan-quota { margin: 0 0 var(--s-2); font-size: var(--fs-meta); color: var(--muted); }
+.plan-buy {
+  margin-top: auto;
+  height: 34px;
+  border-radius: var(--r-sm);
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.plan-buy:hover { background: var(--accent-strong); }
+.plan-buy:disabled { background: var(--hair); color: var(--muted); cursor: default; }
+.plans-account { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-4); margin-top: var(--s-4); font-size: var(--fs-meta); color: var(--muted); }
+.plans-account a { color: var(--accent); }
+.plans-notice { margin: var(--s-4) 0 0; font-size: var(--fs-ui); color: var(--flag); }
+.plans-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: var(--s-5);
+  font-size: var(--fs-meta);
+  color: var(--muted);
+}
+.plans-foot a { color: var(--accent); text-decoration: none; }
+.plans-sandbox { padding: 2px 8px; border-radius: var(--r-pill); background: var(--flag-bg, #FEF3C7); color: var(--flag); }
+@media (max-width: 760px) { .plans-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 .txt { color: var(--muted); white-space: nowrap; transition: color var(--dur-fast), background var(--dur-fast); }
 .txt:hover { color: var(--ink); }

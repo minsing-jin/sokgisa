@@ -17,6 +17,8 @@ export interface ServerProxyCapabilities {
   hasOpenRouter: boolean;
   /** Server routes /api/llm/chat through an OpenAI-compatible gateway (myproxy). */
   hasMyProxy?: boolean;
+  /** Server relays AssemblyAI with its own key, metered against the account quota. */
+  hasManagedStt?: boolean;
 }
 
 /**
@@ -43,7 +45,7 @@ export function resolveSttRoute(
   const isAvailable = (id: ConcreteSttProviderId): boolean => {
     switch (id) {
       case 'assemblyai':
-        return Boolean(settings.assemblyAiApiKey.trim() || proxy.hasAssemblyAi);
+        return Boolean(settings.assemblyAiApiKey.trim() || proxy.hasAssemblyAi || proxy.hasManagedStt);
       case 'soniox':
         return Boolean(settings.sonioxApiKey.trim());
       case 'elevenlabs':

@@ -1,0 +1,34 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "sokgisa",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "AccountDO" },
+      { "name": "TRIAL_GATE", "class_name": "TrialGate" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountDO", "TrialGate"] }],
+  // Public values only. Secrets (ASSEMBLYAI_API_KEY, MYPROXY_API_KEY, PADDLE_WEBHOOK_SECRET) go in `.dev.vars` locally and `wrangler secret put` in production.
+  "vars": {
+    "PADDLE_ENV": "sandbox",
+    "PADDLE_CLIENT_TOKEN": "",
+    "PADDLE_PRICE_STARTER": "pri_local_starter",
+    "PADDLE_PRICE_PRO": "pri_local_pro",
+    "PADDLE_PRICE_STUDIO": "pri_local_studio",
+    "PADDLE_PRICE_TOPUP": "pri_local_topup",
+    "MYPROXY_BASE_URL": "https://proxy.nomadamas.org/v1",
+    "MYPROXY_LLM_MODEL": "claude-sonnet-4.5",
+    "SPONSOR_URL": "",
+    // Paddle customer portal link (Paddle > Checkout settings); shown as "구독 관리·해지"
+    "PADDLE_PORTAL_URL": ""
+  },
+  "observability": { "enabled": true, "head_sampling_rate": 1 }
+}

@@ -8,6 +8,10 @@ import {
   runProofreaderAndSynthesizerAgent,
   synthesizeMinutesOffline,
   tryLocalTypoPatch,
+  applyPendingCorrections,
+  createPendingCorrection,
+  isBareCorrection,
+  type PendingCorrection,
 } from '../engine/agenticMinutes';
 import { parseComposerInput, type ParsedCommand } from '../engine/composerParser';
 import {
@@ -35,6 +39,14 @@ import {
   saveGlossary,
   saveSettings,
 } from '../services/storage';
+import {
+  ensureAccount,
+  fetchBillingConfig,
+  fetchQuota,
+  getStoredAccountId,
+  type BillingConfig,
+  type QuotaStatus,
+} from '../services/account';
 import { createConcreteSttAdapter, type SttAdapter } from '../services/sttAdapters';
 import {
   resolveSttRoute,
@@ -82,6 +94,9 @@ export function useMeetingSession() {
     hasOpenAi: false,
     hasOpenRouter: false,
   });
+  const [quota, setQuota] = useState<QuotaStatus | null>(null);
+  const [billing, setBilling] = useState<BillingConfig | null>(null);
+  const [accountError, setAccountError] = useState<string | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -146,6 +161,7 @@ export function useMeetingSession() {
   const mermaidRef = useRef(mermaid);
   const utterancesRef = useRef(utterances);
   const pendingSynthRef = useRef<TranscriptUtterance[]>([]);
+  const pendingCorrectionsRef = useRef<PendingCorrection[]>([]);
   const synthTimerRef = useRef<number | null>(null);
   const flashItemsTimerRef = useRef<number | null>(null);
   const steeringEpochRef = useRef(0);
@@ -173,22 +189,42 @@ export function useMeetingSession() {
   useEffect(() => { pinnedItemIdRef.current = pinnedItemId; }, [pinnedItemId]);
   useEffect(() => { autoDiagramRef.current = autoDiagram; }, [autoDiagram]);
 
-  // Discover local dev server proxy capabilities (OpenAI / OpenRouter) without exposing secrets
+  // Discover server capabilities, then bootstrap the quota account when managed keys exist
   useEffect(() => {
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: Partial<ServerProxyCapabilities> | null) => {
-        if (data) {
-          setProxyCaps({
-            hasAssemblyAi: Boolean(data.hasAssemblyAi),
-            hasOpenAi: Boolean(data.hasOpenAi),
-            hasOpenRouter: Boolean(data.hasOpenRouter),
-            hasMyProxy: Boolean(data.hasMyProxy),
-          });
-        }
-      })
-      .catch(() => {});
+    void (async () => {
+      const data = (await fetch('/api/health')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null)) as Partial<ServerProxyCapabilities> | null;
+      if (!data) return;
+      const caps: ServerProxyCapabilities = {
+        hasAssemblyAi: Boolean(data.hasAssemblyAi),
+        hasOpenAi: Boolean(data.hasOpenAi),
+        hasOpenRouter: Boolean(data.hasOpenRouter),
+        hasMyProxy: Boolean(data.hasMyProxy),
+        hasManagedStt: Boolean(data.hasManagedStt),
+      };
+      setProxyCaps(caps);
+      if (!caps.hasManagedStt) return;
+      setBilling(await fetchBillingConfig());
+      const account = await ensureAccount();
+      if ('error' in account) setAccountError(account.error);
+      else setQuota(account.quota);
+    })();
   }, []);
+
+  const refreshQuota = useCallback(async () => {
+    const id = getStoredAccountId();
+    if (!id) return;
+    const next = await fetchQuota(id);
+    if (next) setQuota(next);
+  }, []);
+
+  // The chip counts down while the managed relay meters the live session
+  useEffect(() => {
+    if (!isRecording || !proxyCaps.hasManagedStt) return;
+    const timer = window.setInterval(() => void refreshQuota(), 20_000);
+    return () => window.clearInterval(timer);
+  }, [isRecording, proxyCaps.hasManagedStt, refreshQuota]);
 
   useEffect(() => {
     return () => {
@@ -1143,6 +1179,8 @@ export function useMeetingSession() {
     }
     if (audioRef.current?.hasAudio()) await audioRef.current.stop();
     setIsRecording(false);
+    // The relay flushes metered seconds on close; give it a beat, then show the new balance
+    window.setTimeout(() => void refreshQuota(), 800);
     setInterimText('');
     setDrawerOpen(false);
     setSettingsOpen(false);
@@ -1177,7 +1215,7 @@ export function useMeetingSession() {
       setIsSynthesizing(false);
       setPhase('minutes');
     }
-  }, [title, settings, dismissFocusQuestion]);
+  }, [title, settings, dismissFocusQuestion, refreshQuota]);
 
   const finalizeMinutes = useCallback(async () => {
     setIsSynthesizing(true);
@@ -1197,6 +1235,24 @@ export function useMeetingSession() {
     setStatusMessage(enhancedByLlm ? 'LLM 보조 정리 완료 (확정 사실 불변)' : '회의록 완성');
     setPhase('minutes');
   }, [title, verifyCards, settings]);
+
+  const adoptSteeringRules = useCallback((rules: Array<{ wrong: string; right: string }>) => {
+    if (rules.length === 0) return;
+    let curG = glossaryRef.current;
+    let curU = utterancesRef.current;
+    for (const r of rules) {
+      const applied = addOrUpdateGlossaryRule(curG, curU, r.wrong, r.right);
+      curG = applied.glossary;
+      curU = applied.utterances;
+    }
+    glossaryRef.current = curG;
+    utterancesRef.current = curU;
+    setGlossary(curG);
+    saveGlossary(curG);
+    setUtterances(curU);
+    setBlocks((prev) => applyGlossaryToBlocks(prev, curG));
+    sttRef.current?.updateContextTerms(curG.map((g) => g.right));
+  }, []);
 
   const drainSteeringQueue = useCallback(async () => {
     if (steeringRunningRef.current) return;
@@ -1228,9 +1284,15 @@ export function useMeetingSession() {
         // A Proofreader run started while the Steering call was in flight predates this patch
         invalidateProofreader();
         // The phrase may have been still in the live bar when the user typed it: retry on fresh bullets
-        if (patch.affectedItemIds.length === 0 && patch.reply.startsWith('⚠')) {
+        if (patch.affectedItemIds.length === 0 && patch.reply.startsWith('⚠') && !job.targetItemId && isBareCorrection(job.text)) {
           const retry = tryLocalTypoPatch(job.text, structuredItemsRef.current, mermaidRef.current, Date.now(), 0.5);
-          if (retry) Object.assign(patch, retry);
+          if (retry) {
+            Object.assign(patch, retry);
+          } else {
+            // The phrase is likely still being spoken: hold it and apply when it lands as a bullet
+            pendingCorrectionsRef.current.push(createPendingCorrection(job.text, Date.now()));
+            patch.reply = `⏳ "${job.text}" — 아직 회의록에 없어 대기 중. 해당 발화가 올라오면 바로 고칩니다 (30초).`;
+          }
         }
         structuredItemsRef.current = mergeSteeringPatch(structuredItemsRef.current, patch);
         setStructuredItems((latest) => mergeSteeringPatch(latest, patch));
@@ -1246,22 +1308,7 @@ export function useMeetingSession() {
           mermaidRef.current = patch.mermaid;
           setMermaid(patch.mermaid);
         }
-        if (patch.newGlossaryRules.length > 0) {
-          let curG = glossaryRef.current;
-          let curU = utterancesRef.current;
-          for (const r of patch.newGlossaryRules) {
-            const applied = addOrUpdateGlossaryRule(curG, curU, r.wrong, r.right);
-            curG = applied.glossary;
-            curU = applied.utterances;
-          }
-          glossaryRef.current = curG;
-          utterancesRef.current = curU;
-          setGlossary(curG);
-          saveGlossary(curG);
-          setUtterances(curU);
-          setBlocks((prev) => applyGlossaryToBlocks(prev, curG));
-          sttRef.current?.updateContextTerms(curG.map((g) => g.right));
-        }
+        adoptSteeringRules(patch.newGlossaryRules);
         flashItemIds(patch.affectedItemIds);
         setSteeringMessages((prev) => [
           ...prev,
@@ -1279,7 +1326,37 @@ export function useMeetingSession() {
       setSteeringPendingCount(0);
       setIsSteeringBusy(false);
     }
-  }, [settings, pushUndo, flashItemIds, invalidateProofreader, applySpeakerNames]);
+  }, [settings, pushUndo, flashItemIds, invalidateProofreader, applySpeakerNames, adoptSteeringRules]);
+
+  // Apply corrections that were waiting for their phrase to reach the minutes
+  useEffect(() => {
+    if (pendingCorrectionsRef.current.length === 0) return;
+    const { patches, remaining } = applyPendingCorrections(
+      pendingCorrectionsRef.current,
+      structuredItems,
+      mermaidRef.current,
+      Date.now(),
+    );
+    pendingCorrectionsRef.current = remaining;
+    if (patches.length === 0) return;
+    invalidateProofreader();
+    for (const patch of patches) {
+      structuredItemsRef.current = mergeSteeringPatch(structuredItemsRef.current, patch);
+      setStructuredItems((latest) => mergeSteeringPatch(latest, patch));
+      adoptSteeringRules(patch.newGlossaryRules);
+    }
+    flashItemIds(patches.flatMap((p) => p.affectedItemIds));
+    setSteeringMessages((prev) => [
+      ...prev,
+      ...patches.map((patch, i) => ({
+        id: `sm-p-${Date.now()}-${i}`,
+        role: 'agent' as const,
+        text: patch.reply,
+        timestampSec: Math.floor(elapsedRef.current),
+        affectedItemIds: patch.affectedItemIds,
+      })),
+    ]);
+  }, [structuredItems, invalidateProofreader, adoptSteeringRules, flashItemIds]);
 
   const sendSteeringInstruction = useCallback(
     async (instruction: string, targetItemId?: string | null) => {
@@ -1326,6 +1403,7 @@ export function useMeetingSession() {
     proofreadAbortRef.current?.abort();
     proofreadAbortRef.current = null;
     steeringQueueRef.current = [];
+    pendingCorrectionsRef.current = [];
     setSteeringPendingCount(0);
     setPinnedItemId(null);
     steeringEpochRef.current += 1;
@@ -1434,5 +1512,9 @@ export function useMeetingSession() {
     playSnippetAt,
     confirmVerifyCard,
     resetMeeting,
+    quota,
+    billing,
+    accountError,
+    refreshQuota,
   };
 }

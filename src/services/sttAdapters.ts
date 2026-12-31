@@ -3,6 +3,7 @@ import type {
   ConcreteSttProviderId,
   LanguageCode,
 } from '../types/meeting';
+import { fetchQuota, getStoredAccountId } from './account';
 import type { ServerProxyCapabilities } from './sttRouter';
 
 export interface SttEvent {
@@ -86,6 +87,7 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
   private processor: ScriptProcessorNode | null = null;
   private contextTerms: string[] = [];
   private speakerMap = new Map<string, number>();
+  private stopped = false;
 
   constructor(
     private readonly settings: AppSettings,
@@ -120,9 +122,11 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
     onError: (message: string) => void;
     onStatus: (status: string) => void;
   }): Promise<void> {
+    this.stopped = false;
     const key = this.settings.assemblyAiApiKey.trim();
-    if (!key && !this.proxy.hasAssemblyAi) {
-      onError('AssemblyAI API 키가 필요합니다. (무료 $50 크레딧 · 다화자 실시간 1위)');
+    const accountId = key ? null : getStoredAccountId();
+    if (!key && !(this.proxy.hasManagedStt && accountId)) {
+      onError('AssemblyAI API 키를 넣거나(BYOK, 무료) 플랜 쿼타를 사용하세요.');
       return;
     }
     if (!this.stream) {
@@ -130,29 +134,7 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
       return;
     }
 
-    let token = '';
-    try {
-      const res = await fetch('/api/stt/assemblyai-token', {
-        method: 'POST',
-        headers: key ? { 'x-assemblyai-key': key } : undefined,
-      });
-      if (!res.ok) {
-        onError('AssemblyAI 임시 토큰 발급 실패 — API 키를 확인해 주세요.');
-        return;
-      }
-      const data = (await res.json()) as { token?: string };
-      token = data.token ?? '';
-    } catch {
-      onError('AssemblyAI 토큰 서버에 연결할 수 없습니다.');
-      return;
-    }
-    if (!token) {
-      onError('AssemblyAI 임시 토큰이 비어 있습니다.');
-      return;
-    }
-
     const params = new URLSearchParams({
-      token,
       sample_rate: '16000',
       speech_model: 'assemblyai-stt-3-7-realtime-agent',
       speaker_labels: 'true',
@@ -164,11 +146,46 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
       params.set('keyterms_prompt', JSON.stringify(this.contextTerms.slice(0, 100)));
     }
 
-    const ws = new WebSocket(`wss://streaming.assemblyai.com/v3/ws?${params.toString()}`);
+    let wsUrl: string;
+    if (key) {
+      // BYOK: user's own key mints a short-lived token; audio goes straight to AssemblyAI
+      try {
+        const res = await fetch('/api/stt/assemblyai-token', {
+          method: 'POST',
+          headers: { 'x-assemblyai-key': key },
+        });
+        const data = res.ok ? ((await res.json()) as { token?: string }) : {};
+        if (!data.token) {
+          onError('AssemblyAI 임시 토큰 발급 실패 — API 키를 확인해 주세요.');
+          return;
+        }
+        params.set('token', data.token);
+      } catch {
+        onError('AssemblyAI 토큰 서버에 연결할 수 없습니다.');
+        return;
+      }
+      wsUrl = `wss://streaming.assemblyai.com/v3/ws?${params.toString()}`;
+    } else {
+      // Managed: server relays with its key and meters socket time against the plan quota.
+      // A WebSocket cannot report why it was refused, so check the balance first.
+      const quota = await fetchQuota(accountId!);
+      if (quota && quota.remainingSec <= 0) {
+        onError('남은 쿼타가 없습니다. 충전하거나 내 키(BYOK)를 입력하세요.');
+        return;
+      }
+      params.set('account', accountId!);
+      const origin = window.location.origin.replace(/^http/, 'ws');
+      wsUrl = `${origin}/api/stt/managed?${params.toString()}`;
+    }
+
+    // stop() may have run while the token or balance request was pending; a late socket would keep billing
+    if (this.stopped) return;
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
     ws.onopen = async () => {
-      onStatus('AssemblyAI STT-3.7-Realtime-Agent 연결됨');
+      onStatus(key ? 'AssemblyAI STT-3.7 연결됨 (내 키)' : 'AssemblyAI STT-3.7 연결됨 (플랜 쿼타)');
       if (!this.stream) return;
       const ctx = new AudioContext();
       this.audioCtx = ctx;
@@ -277,6 +294,9 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
     };
 
     ws.onerror = () => onError('AssemblyAI WebSocket 연결 실패');
+    ws.onclose = (ev) => {
+      if (ev.code === 4002) onError('플랜 쿼타를 모두 사용했습니다. 충전하거나 내 키(BYOK)로 계속하세요.');
+    };
   }
 
   updateContextTerms(terms: string[]): void {
@@ -284,6 +304,7 @@ class AssemblyAi37RealtimeAdapter implements SttAdapter {
   }
 
   stop(): void {
+    this.stopped = true;
     this.processor?.disconnect();
     this.processor = null;
     if (this.audioCtx) {
@@ -898,7 +919,11 @@ class OpenRouterAudioAdapter implements SttAdapter {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(directKey ? { Authorization: `Bearer ${directKey}` } : {}),
+            ...(directKey
+              ? { Authorization: `Bearer ${directKey}` }
+              : getStoredAccountId()
+                ? { Authorization: `Bearer ${getStoredAccountId()}` }
+                : {}),
           },
           body: JSON.stringify({
             model: 'google/gemini-flash-latest',

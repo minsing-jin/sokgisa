@@ -5,6 +5,7 @@ import type {
   MinutesBlock,
   SpeakerCluster,
 } from '../types/meeting';
+import { getStoredAccountId } from '../services/account';
 import type { ServerProxyCapabilities } from '../services/sttRouter';
 import { applyGlossaryToText } from './glossary';
 
@@ -222,20 +223,17 @@ export function resolveLlmEndpoint(
       openRouterExtras: false,
     };
   }
-  if (proxy.hasMyProxy) {
+  if (proxy.hasMyProxy || proxy.hasOpenRouter || proxy.hasOpenAi) {
+    // Server-side keys are metered against the account quota on the hosted Worker
+    const accountId = getStoredAccountId();
     return {
       endpoint: '/api/llm/chat',
-      headers: { 'Content-Type': 'application/json' },
-      model: MYPROXY_DEFAULT_MODEL,
-      openRouterExtras: false,
-    };
-  }
-  if (proxy.hasOpenRouter || proxy.hasOpenAi) {
-    return {
-      endpoint: '/api/llm/chat',
-      headers: { 'Content-Type': 'application/json' },
-      model: proxy.hasOpenRouter ? 'google/gemini-3.1-flash-lite' : 'gpt-4o-mini',
-      openRouterExtras: proxy.hasOpenRouter,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(accountId ? { Authorization: `Bearer ${accountId}` } : {}),
+      },
+      model: proxy.hasMyProxy ? MYPROXY_DEFAULT_MODEL : proxy.hasOpenRouter ? 'google/gemini-3.1-flash-lite' : 'gpt-4o-mini',
+      openRouterExtras: !proxy.hasMyProxy && proxy.hasOpenRouter,
     };
   }
   return { endpoint: null, headers: {}, model: '', openRouterExtras: false };

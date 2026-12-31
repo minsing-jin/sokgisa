@@ -2,17 +2,20 @@ import { useEffect, useState } from 'react';
 import { EnginePopover } from './components/EnginePopover';
 import { LiveMinutesView } from './components/LiveMinutesView';
 import { MinutesView } from './components/MinutesView';
+import { PlansPanel } from './components/PlansPanel';
 import { ReadyView } from './components/ReadyView';
 import { SteeringChat } from './components/SteeringChat';
 import { TranscriptDrawer } from './components/TranscriptDrawer';
 import { VerifyView } from './components/VerifyView';
 import { useMeetingSession } from './hooks/useMeetingSession';
+import { formatQuota } from './services/account';
 import { formatTime } from './types/meeting';
 
 export function App() {
   const s = useMeetingSession();
   const [glossaryPopOpen, setGlossaryPopOpen] = useState(false);
   const [readyStage, setReadyStage] = useState(false);
+  const [plansOpen, setPlansOpen] = useState(false);
   // Listening-mode global keymap per DESIGN_SYSTEM.md v2.0 §6.11
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -140,6 +143,16 @@ export function App() {
           </nav>
 
           <div className="bar-right">
+            {s.quota && (
+              <button
+                type="button"
+                className={`quota-chip${s.quota.remainingSec < 600 ? ' low' : ''}`}
+                onClick={() => setPlansOpen(true)}
+                title="남은 쿼타 · 요금제"
+              >
+                <span className="mono">{formatQuota(s.quota.remainingSec)}</span>
+              </button>
+            )}
             {!s.isRecording && s.blocks.length === 0 && (
               <button
                 type="button"
@@ -229,6 +242,17 @@ export function App() {
           />
         </div>
       </section>
+
+      <PlansPanel
+        open={plansOpen}
+        quota={s.quota}
+        billing={s.billing}
+        onClose={() => setPlansOpen(false)}
+        onPaid={() => {
+          // Webhook lands asynchronously; poll briefly for the new balance
+          for (const delay of [1500, 4000, 9000]) window.setTimeout(() => void s.refreshQuota(), delay);
+        }}
+      />
 
       {/* ② Ranked 60s Wrap-Up Queue */}
       <VerifyView
